@@ -92,6 +92,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   Name: {fileID: 857826377799910844}
   Button: {fileID: 4701344421301256321}
+  Slider: {fileID: 0}
 --- !u!1 &4970516181956112805
 GameObject:
   m_ObjectHideFlags: 0
