@@ -1462,8 +1462,8 @@ MonoBehaviour:
   m_TargetGraphic: {fileID: 1479657991}
   m_HandleRect: {fileID: 1479657990}
   m_Direction: 0
-  m_Value: 1
-  m_Size: 1
+  m_Value: 0
+  m_Size: 0.9999999
   m_NumberOfSteps: 0
   m_OnValueChanged:
     m_PersistentCalls:
@@ -51460,7 +51460,7 @@ MonoBehaviour:
   m_TargetGraphic: {fileID: 1326794264}
   m_HandleRect: {fileID: 1326794262}
   m_Direction: 2
-  m_Value: 1
+  m_Value: 0
   m_Size: 1
   m_NumberOfSteps: 0
   m_OnValueChanged:
