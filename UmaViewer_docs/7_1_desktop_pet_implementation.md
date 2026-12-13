@@ -984,3 +984,32 @@ camY = Lerp(CameraNormalY, ViewerFaceY, k)
 **修复**：`PetTrayIcon` 创建托盘窗口时把 `hWndParent` 设为 Unity 主窗口（对顶层窗口即 owner，句柄来自 `PetWindowStyle.MainWindow`，`Init` 时缓存）。此后无论枚举顺序是先遇到托盘窗口（→attach 其 owner=主窗口）还是先遇到主窗口（→直接 attach），都落回主窗口；托盘窗口仍是顶层窗口，`TaskbarCreated` 广播与 Shell_NotifyIcon 回调照常可收。owner 主窗口销毁时 Windows 自动销毁 owned 窗口，WndProc 已处理 `WM_DESTROY` 优雅退出。若 Init 时主窗口尚未就绪（`MainWindow` 为 Zero）会写告警日志 `Tray: owner window not resolved yet`。
 
 **验证**：重建后实机启动，日志恢复 `Window: handle ready, size=(160.00, 200.00)` 与 `DIAG: client=(160.00, 200.00)`（即 UWC 的 `GetClientSize` 作用于主窗口，目标定位正确），同时 `Tray: window created, owner=722368` 与主窗口缓存句柄一致；`GetWindow(tray, GW_OWNER)` 实测返回主窗口。视觉上的透明效果请用户实机确认。构建日志 `verification\tray_owner_fix_build.log`。
+
+## 25. 第二十三轮：桌宠免任务栏、托盘菜单贴图标弹出（2026-12-13 晚）
+
+三项实机反馈的整改：
+
+### 25.1 桌宠模式不占任务栏（任务 1）
+
+`PetWindowStyle.SetShowInTaskbar(bool)`：加 / 清 `WS_EX_TOOLWINDOW`（工具窗口不进任务栏与 Alt+Tab），写入后 `SWP_FRAMECHANGED` 通知。`ApplyWindowForMode(pet)` 中调用：桌宠隐藏任务栏图标（系统托盘是唯一常驻入口），查看器（含全屏 `SetResolution` 重建后的默认样式）恢复。时序保障：`InitTrayIcon`（缓存 `MainWindowHandle`）先于 `ApplyWindowForMode` 执行——Tool 窗口不算 `Process.MainWindowHandle`，顺序颠倒会导致句柄解析失败。
+
+### 25.2 托盘右键菜单贴托盘图标弹出（任务 2 / 3）
+
+**旧行为**：托盘右键 → 先恢复桌宠折叠窗口再在**角色旁**弹菜单（未最小化时菜单也跑到了模型处）；最小化时右键则出现"小号模型 + 菜单不展开 / 菜单被裁切"（恢复折叠窗口与菜单扩窗两步过渡互相打架）。
+
+**新行为（托盘菜单模式）**：
+
+- `PetTrayIcon`：右键事件在 WndProc 里当场 `GetCursorPos` 抓鼠标屏幕坐标（此时鼠标正压在托盘图标上），随 `TrayEvent{action,x,y}` 入队；主线程 `TryDequeue(out action, out menuX, out menuY)`。
+- `PetRuntime.ShowTrayMenuAt(cursorX, cursorY)`：窗口临时改为菜单尺寸（`MenuWidth + 2×margin` 宽、`MenuHeight + 2×margin` 高），右缘对齐图标右侧 12px、窗口顶在图标上方 6px（坐标从左上原点换算到 UWC 左下原点，主屏内钳制）；`SetPetWindowMasked(size, pos, showCharacterAfter:false)`——扩窗过渡照旧但**过渡后角色保持隐藏**（新增第三参，默认 true 不影响原调用点）；`SetOverlayRect` 让菜单 UI 贴窗口顶部（= 从图标处向下上方展开的托盘菜单习惯）；窗口临时置顶；`SetForegroundWindow` + 1.2s 失焦宽限。
+- `Update` 每帧检测 `_trayMenuActive && !IsMenuOpen` → `EndTrayMenu()` 恢复：最小化来的回最小化（`MinimizeToTray`）；桌宠来的收窗回 `_collapsedPos` 折叠形态并恢复气泡 / 散步循环；查看器来的把窗口还原为查看器尺寸居中。菜单项自行转移状态时（最小化已隐藏 / 查看器已切换）不再重复恢复；菜单期间打开的面板（切换模型等）按 `CurrentOverlay` 直接重排避免"先收后开"抖动。
+- 菜单打开时托盘左键 = 收菜单恢复原状态，再按常规唤出（从最小化菜单直接左键 → 一路恢复到桌宠显示）。
+
+### 25.3 改动文件与验证
+
+| 文件 | 改动 |
+| --- | --- |
+| `PetWindowStyle.cs` | `SetShowInTaskbar` / `IsShowInTaskbar`（WS_EX_TOOLWINDOW 开关） |
+| `PetTrayIcon.cs` | `TrayEvent` 结构（action + 菜单坐标）；WndProc 右键当场 `GetCursorPos`；`EnqueueMenuAtCursor`；`TryDequeue` 双出参 |
+| `PetRuntime.cs` | `ApplyWindowForMode` 调任务栏开关；`OnTrayAction` 重排（右键 → `ShowTrayMenuAt`）；`ShowTrayMenuAt` / `EndTrayMenu` / Update 检测；`SetPetWindowMasked` / `OverlayWindowRoutine` 增 `showCharacterAfter`；托盘菜单期间停气泡 / 散步循环、临时置顶 |
+
+**验证**：编译 0 `error CS`（`verification\tray_menu_compile.log`）、Win64 构建成功（`verification\tray_menu_build.log`）。实机：主窗口 exstyle=0x88（TOPMOST|TOOLWINDOW，任务栏无图标）；模拟托盘右键（向托盘窗口 PostMessage）日志 `Tray: menu at cursor 1927,1035, win=268x432, pos=(1671,139)`（光标上方、右缘对齐）且窗口过渡正常；模拟托盘左键后 `Overlay window: 268x432 -> 160x200, pos=(1995,547)`（回到折叠位置）。视觉观感（菜单贴图标弹出、关闭后桌宠回位、任务栏不出现图标）请用户 GUI 实机确认。

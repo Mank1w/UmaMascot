@@ -92,6 +92,13 @@ namespace DesktopPet
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int x;
+            public int y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private struct ICONINFO
         {
             public int fIcon;
@@ -185,7 +192,17 @@ namespace DesktopPet
         [DllImport("user32.dll")]
         private static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
 
-        private static readonly Queue<PetTrayAction> Actions = new Queue<PetTrayAction>();
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT pt);
+
+        private struct TrayEvent
+        {
+            public PetTrayAction Action;
+            public int MenuX;   // 触发右键时的鼠标屏幕坐标（左上原点，物理像素）
+            public int MenuY;
+        }
+
+        private static readonly Queue<TrayEvent> Actions = new Queue<TrayEvent>();
         private static WndProcDelegate _wndProc;   // 必须保活，防止委托被 GC 后回调失效
         private static Thread _thread;
         private static IntPtr _hWnd;
@@ -232,17 +249,22 @@ namespace DesktopPet
         public static bool IsRunning { get { return _thread != null && _thread.IsAlive; } }
 
         /// <summary>主线程消费托盘事件；不涉及任何 Win32 调用。</summary>
-        public static bool TryDequeue(out PetTrayAction action)
+        public static bool TryDequeue(out PetTrayAction action, out int menuX, out int menuY)
         {
             lock (Actions)
             {
                 if (Actions.Count > 0)
                 {
-                    action = Actions.Dequeue();
+                    var e = Actions.Dequeue();
+                    action = e.Action;
+                    menuX = e.MenuX;
+                    menuY = e.MenuY;
                     return true;
                 }
             }
             action = PetTrayAction.ShowPet;
+            menuX = 0;
+            menuY = 0;
             return false;
         }
 
@@ -257,12 +279,13 @@ namespace DesktopPet
 #endif
         }
 
-        private static void Enqueue(PetTrayAction action)
+        private static void Enqueue(PetTrayAction action, int menuX = 0, int menuY = 0)
         {
             if (_shuttingDown) return;
             lock (Actions)
             {
-                if (Actions.Count < 8) Actions.Enqueue(action);
+                if (Actions.Count < 8)
+                    Actions.Enqueue(new TrayEvent { Action = action, MenuX = menuX, MenuY = menuY });
             }
         }
 
@@ -383,12 +406,12 @@ namespace DesktopPet
                 {
                     int cmd = (int)((long)lParam & 0xFFFF);
                     if (cmd == WmLButtonUp || cmd == WmLButtonDblClk) Enqueue(PetTrayAction.ShowPet);
-                    else if (cmd == WmRButtonUp) Enqueue(PetTrayAction.Menu);
+                    else if (cmd == WmRButtonUp) EnqueueMenuAtCursor();
                     return IntPtr.Zero;
                 }
                 if (msg == WmContextMenu)
                 {
-                    Enqueue(PetTrayAction.Menu);
+                    EnqueueMenuAtCursor();
                     return IntPtr.Zero;
                 }
                 if (msg == WmClose || msg == WmDestroy)
@@ -400,6 +423,15 @@ namespace DesktopPet
             }
             catch (Exception e) { PetLog.Write("Tray: wndproc " + e.Message); }
             return DefWindowProc(hWnd, msg, wParam, lParam);
+        }
+
+        /// <summary>右键菜单事件：当场抓取鼠标屏幕坐标（此时鼠标正压在托盘图标上），
+        /// 随事件入队，主线程据此把菜单弹到托盘图标旁而不是角色旁。</summary>
+        private static void EnqueueMenuAtCursor()
+        {
+            POINT pt;
+            if (GetCursorPos(out pt)) Enqueue(PetTrayAction.Menu, pt.x, pt.y);
+            else Enqueue(PetTrayAction.Menu);
         }
 
         private static void AddIcon()

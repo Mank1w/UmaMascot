@@ -100,6 +100,10 @@ namespace DesktopPet
         private bool _trayHidden;
         private Camera _trayHiddenCamera;
         private float _trayMenuGraceUntil;
+        // 托盘右键菜单模式：菜单窗口贴托盘图标弹出、隐藏角色渲染器；
+        // 关闭后按进入前的状态（最小化 / 桌宠折叠）恢复。
+        private bool _trayMenuActive;
+        private bool _trayMenuWasHidden;
 
         // 拖拽状态（使用屏幕绝对坐标，避免窗口内坐标造成的反馈震荡）
         private Vector2 _dragStartCursor;
@@ -451,6 +455,8 @@ namespace DesktopPet
             // 只依赖 UWC 不够：从查看器切回时窗口样式可能已被改写，余下的缩放边框会让
             // Windows 重新绘制白色圆角背景与阴影（即白框），这里同步清一次。
             if (pet) PetWindowStyle.SetResizable(false);
+            // 桌宠不在任务栏占位（托盘是唯一常驻入口）；查看器（含全屏重建后的默认样式）有任务栏图标。
+            PetWindowStyle.SetShowInTaskbar(!pet);
             if (_windowApplied)
             {
                 _uwc.isClickThrough = false;
@@ -577,7 +583,7 @@ namespace DesktopPet
         /// 被拉伸的旧帧基本是透明的；等待与淡入均带帧数 / 超时上限，任何情况下
         /// 不会停留在隐藏状态。纯移动窗口不会拉伸旧帧，直接移动即可，无需过渡。
         /// </summary>
-        private void SetPetWindowMasked(Vector2 size, Vector2 pos)
+        private void SetPetWindowMasked(Vector2 size, Vector2 pos, bool showCharacterAfter = true)
         {
             if (_uwc == null || !_windowApplied) return;
 
@@ -585,14 +591,15 @@ namespace DesktopPet
             if ((int)client.x == (int)size.x && (int)client.y == (int)size.y)
             {
                 _uwc.windowPosition = pos;
+                if (!showCharacterAfter) SetCharacterRenderersHidden(true);
                 return;
             }
 
             if (_overlayWindowCo != null) StopCoroutine(_overlayWindowCo);
-            _overlayWindowCo = StartCoroutine(OverlayWindowRoutine(size, pos));
+            _overlayWindowCo = StartCoroutine(OverlayWindowRoutine(size, pos, showCharacterAfter));
         }
 
-        private IEnumerator OverlayWindowRoutine(Vector2 size, Vector2 pos)
+        private IEnumerator OverlayWindowRoutine(Vector2 size, Vector2 pos, bool showCharacterAfter)
         {
             // ColorKey 模式下 LWA_ALPHA 会顶掉颜色键透明，禁用整窗淡入淡出，
             // 只靠关闭角色渲染器遮罩；Alpha 模式（当前默认运行模式）两道遮罩并用。
@@ -629,7 +636,7 @@ namespace DesktopPet
             // 隐藏状态下再渲一帧，确保恢复显示时看到的首帧已是目标布局。
             yield return null;
 
-            SetCharacterRenderersHidden(false);
+            if (showCharacterAfter) SetCharacterRenderersHidden(false);
             if (useFade)
             {
                 const float fadeInSeconds = 0.12f;
@@ -1184,14 +1191,28 @@ namespace DesktopPet
         }
 
         /// <summary>
-        /// 托盘左键＝直接呼出桌宠；右键＝先恢复窗口再呼出菜单栏。
-        /// 恢复前先把窗口改回折叠尺寸并放回记录的位置，隐藏期间不做这类窗口操作，
-        /// 因此显示出来的第一帧就是正确的桌宠形态。
+        /// 托盘左键＝直接呼出桌宠；右键＝进入托盘菜单模式：窗口贴托盘图标弹出菜单、
+        /// 隐藏角色渲染器，菜单关闭后按进入前的状态（最小化 / 桌宠折叠）恢复。
         /// </summary>
-        private void OnTrayAction(PetTrayAction action)
+        private void OnTrayAction(PetTrayAction action, int menuX, int menuY)
         {
             bool withMenu = action == PetTrayAction.Menu;
-            PetLog.Write("Tray: action=" + action + ", hidden=" + _trayHidden);
+            PetLog.Write("Tray: action=" + action + ", hidden=" + _trayHidden +
+                         ", cursor=" + menuX + "," + menuY);
+
+            if (withMenu)
+            {
+                ShowTrayMenuAt(menuX, menuY);
+                return;
+            }
+
+            // 菜单还开着时左键＝收起菜单并恢复原状态，再按常规唤出流程处理。
+            if (_trayMenuActive)
+            {
+                _trayMenuActive = false;
+                if (_ui != null) _ui.HideMenu();
+                EndTrayMenu();
+            }
 
             if (_trayHidden)
             {
@@ -1226,18 +1247,119 @@ namespace DesktopPet
             }
 
             // 左键「直接呼出桌宠」：若当前停在查看器形态，切回桌宠。
-            if (!withMenu && _mode != PetMode.Pet) SwitchMode(PetMode.Pet);
-            if (withMenu) ShowTrayMenu();
+            if (_mode != PetMode.Pet) SwitchMode(PetMode.Pet);
         }
 
-        /// <summary>托盘右键：位置由覆盖层布局统一定位，这里只负责弹出与失焦宽限。</summary>
-        private void ShowTrayMenu()
+        /// <summary>
+        /// 托盘右键：菜单在托盘图标上方弹出（而非角色旁）。窗口临时改为菜单尺寸并
+        /// 移到图标附近，角色渲染器隐藏；进入前的窗口状态（最小化 / 桌宠折叠位置）
+        /// 由 EndTrayMenu 在菜单关闭后恢复。
+        /// </summary>
+        private void ShowTrayMenuAt(int cursorX, int cursorY)
         {
             if (_ui == null) return;
+            if (_trayMenuActive) return;
+
+            _trayMenuActive = true;
+            _trayMenuWasHidden = _trayHidden;
+            bool wasHidden = _trayHidden;
+
+            ForceOverlayWindowCleanup();
+            if (wasHidden)
+            {
+                // 最小化中呼出：恢复相机与显示状态（窗口即将承载菜单）。
+                _trayHidden = false;
+                if (_trayHiddenCamera != null)
+                {
+                    _trayHiddenCamera.enabled = true;
+                    _trayHiddenCamera = null;
+                }
+            }
+            else
+            {
+                // 桌宠正常状态呼出：记录折叠位置，停掉会移动窗口的循环。
+                if (_collapsedPosValid) SaveWindowPosition();
+            }
+            StopBubbleLoop();
+            StopWanderLoop();
+            if (_ui != null) { _ui.Suspended = false; _ui.HideBubble(); }
+            _leftDown = false;
+            _dragging = false;
+            _suppressClick = false;
+
+            // 菜单窗口：菜单本身 220×MenuHeight 贴窗口顶部，四周留 PetOverlayMargin。
+            float menuW = PetUI.MenuWidth;
+            float menuH = PetUI.MenuHeight(_cfg);
+            float mx = Mathf.Max(0, _cfg.PetOverlayMarginX);
+            float my = Mathf.Max(0, _cfg.PetOverlayMarginY);
+            float W = menuW + 2f * mx;
+            float H = menuH + 2f * my;
+            float screenW = Screen.currentResolution.width;
+            float screenH = Screen.currentResolution.height;
+
+            // 光标坐标是左上原点、Unity 窗口坐标是左下原点。
+            // 窗口右缘贴图标右侧 12px、窗口顶在图标上方 6px，菜单恰好从图标处向上展开；
+            // 越界（多屏 / 溢出区折叁）时钳制在主屏内。
+            const float edge = 8f;
+            float winRight = cursorX + 12f;
+            float winTop = screenH - cursorY + 6f;
+            float X = Mathf.Clamp(winRight - W, edge, Mathf.Max(edge, screenW - W - edge));
+            float Y = Mathf.Clamp(winTop - H, edge, Mathf.Max(edge, screenH - H - edge));
+
+            _expanded = false;
+            _overlayKind = PetOverlayKind.Menu;   // 与即将打开的菜单一致，防止 Update 重新 ApplyOverlay
+            _expandedW = W;
+            _expandedH = H;
+            // 菜单窗口临时置顶（查看器窗口平时不置顶，托盘菜单必须压在其它窗口上）。
+            if (_uwc != null && _windowApplied) _uwc.isTopmost = true;
+
+            // 窗口跳到托盘处并过渡显示；角色保持隐藏（菜单期间不显示模型）。
+            if (_uwc != null && _windowApplied)
+                SetPetWindowMasked(new Vector2(W, H), new Vector2(X, Y), false);
+            ApplyCharacterLayout();
+            _ui.SetOverlayRect(new Rect(mx, my, menuW, H - 2f * my), true, (int)W, (int)H);
+
+            PetWindowStyle.SetMainWindowVisible(true);
             _ui.ShowMenu(Vector2.zero, _mode == PetMode.Pet);
             _menuOpenedAt = Time.unscaledTime;
             // SetForegroundWindow 后 Unity 的 isFocused 要过几帧才跟上，短暂屏蔽失焦收起。
             _trayMenuGraceUntil = Time.unscaledTime + 1.2f;
+            PetLog.Write("Tray: menu at cursor " + cursorX + "," + cursorY +
+                         ", win=" + W + "x" + H + ", pos=" + X + "," + Y);
+        }
+
+        /// <summary>托盘菜单关闭后恢复进入前的状态（由 Update 每帧检测菜单已收起触发）。</summary>
+        private void EndTrayMenu()
+        {
+            SetCharacterRenderersHidden(false);
+            // 菜单项（最小化）已自行转移状态时不再恢复。
+            if (_trayHidden) return;
+            if (_mode != PetMode.Pet)
+            {
+                // 查看器模式：把被改成菜单尺寸的窗口还原为查看器窗口并居中。
+                if (_uwc != null && _windowApplied)
+                {
+                    var size = ViewerWindowedSize();
+                    _uwc.windowSize = size;
+                    _uwc.isTopmost = false;
+                    CenterViewerWindow();
+                    _ui.SetOverlayRect(new Rect(0, 0, 0, 0), UiOnRight,
+                        (int)size.x, (int)size.y);
+                }
+                return;
+            }
+            if (_trayMenuWasHidden)
+            {
+                MinimizeToTray();
+                return;
+            }
+            // 按当前 UI 状态重排（菜单刚关→收窗回桌宠折叠；点了「切换模型」等
+            // 已打开面板→直接按面板 kind 从折叠位置扩窗，避免先收后开的抖动）。
+            var kind = _ui != null ? _ui.CurrentOverlay : PetOverlayKind.None;
+            if (_uwc != null && _windowApplied) _uwc.isTopmost = _cfg.Topmost;
+            ApplyOverlay(kind);
+            StartBubbleLoop();
+            StartWanderLoop();
         }
 
         // ---------------------------------------------------------------- 对话
@@ -1572,7 +1694,17 @@ namespace DesktopPet
         {
             // 托盘消息来自独立线程，Unity API 只在主线程消费。
             PetTrayAction trayAction;
-            while (PetTrayIcon.TryDequeue(out trayAction)) OnTrayAction(trayAction);
+            int menuX, menuY;
+            while (PetTrayIcon.TryDequeue(out trayAction, out menuX, out menuY))
+                OnTrayAction(trayAction, menuX, menuY);
+
+            // 托盘菜单已收起（失焦 / 点菜单项 / 点空白）：按进入前状态恢复。
+            // 必须先于失焦收起逻辑之外的窗口重排（ApplyOverlay）执行，避免先把窗口搬回角色旁。
+            if (_trayMenuActive && _ui != null && !_ui.IsMenuOpen)
+            {
+                _trayMenuActive = false;
+                EndTrayMenu();
+            }
 
             // 最小化期间抑制一切窗口 / 覆盖层 / 输入处理，并防止 UWC 等把窗口重新显示。
             if (_trayHidden)

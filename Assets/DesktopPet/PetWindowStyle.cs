@@ -18,8 +18,10 @@ namespace DesktopPet
     internal static class PetWindowStyle
     {
         private const int GWL_STYLE = -16;
+        private const int GWL_EXSTYLE = -20;
         private const int WS_MAXIMIZEBOX = 0x00010000;
         private const int WS_THICKFRAME = 0x00040000;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;   // 工具窗口：不进任务栏 / Alt+Tab
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_NOZORDER = 0x0004;
@@ -95,6 +97,37 @@ namespace DesktopPet
             if (h == IntPtr.Zero) return;
             if (IsWindowVisible(h) != visible) ShowWindow(h, visible ? SW_SHOW : SW_HIDE);
             if (visible) SetForegroundWindow(h);
+#endif
+        }
+
+        /// <summary>
+        /// 桌宠模式隐藏任务栏图标（只留系统托盘），查看器模式恢复。
+        /// 实现：加/清 WS_EX_TOOLWINDOW。注意 Tool 窗口不算 Process.MainWindowHandle，
+        /// 因此必须先 CacheMainWindow 再隐藏（InitTrayIcon 在 ApplyWindowForMode 之前执行）。
+        /// 幂等；每次写入后用 SWP_FRAMECHANGED 通知系统样式已变。
+        /// </summary>
+        public static void SetShowInTaskbar(bool show)
+        {
+#if !UNITY_EDITOR
+            IntPtr h = MainWindow;
+            if (h == IntPtr.Zero) return;
+            int ex = GetWindowLong(h, GWL_EXSTYLE);
+            int target = show ? (ex & ~WS_EX_TOOLWINDOW) : (ex | WS_EX_TOOLWINDOW);
+            if (target == ex) return;
+            SetWindowLong(h, GWL_EXSTYLE, target);
+            SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+#endif
+        }
+
+        public static bool IsShowInTaskbar()
+        {
+#if !UNITY_EDITOR
+            IntPtr h = MainWindow;
+            return h == IntPtr.Zero ||
+                   (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0;
+#else
+            return true;
 #endif
         }
 
