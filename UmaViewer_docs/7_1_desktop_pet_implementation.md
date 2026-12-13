@@ -974,3 +974,13 @@ camY = Lerp(CameraNormalY, ViewerFaceY, k)
 3. `PetTrayIcon.AddIcon` 补成功日志（`Tray: icon added`），此后实机验证可直接看日志判断图标是否挂上。
 
 **验证**：Unity 批处理编译退出码 0、0 个 `error CS`；Win64 构建成功（`verification\tray_fix_build.log`）；实机启动 exe 15s 后日志出现 `Tray: icon added, hicon=4720659`，`FindWindow("UmaDesktopPetTrayWindowClass")` 返回有效句柄，托盘消息窗口确在。最小化/唤回的完整交互仍需用户 GUI 实机确认。
+
+#### 24.5.1 连带回归：透明底丢失（同日晚，随上项修复引入后当即修复）
+
+**现象**：kernel32 修复让托盘线程活了，但桌宠主窗口变成不透明（透明底不见）、`Window: handle ready` 日志消失、DIAG 的 `client=(180.00, 0.00)`（应为 `(160.00, 200.00)`）。
+
+**根因**：LibUniWinC（UWC 的 native 层）定位操作目标窗口的方式是 `EnumWindows` 按 PID 取 **Z 序第一个本进程顶层窗口**（`AttachMyOwnerWindow`）。托盘线程用 `CreateWindowEx(parent=NULL)` 新建的隐藏消息窗口进入 Z 序顶端，且无 owner——UWC 枚举时**抓到了这个托盘窗口**当作操作目标：`GetClientSize` 返回托盘窗口尺寸（180×0），PetRuntime 的 `_windowApplied`（要求 `clientSize.y>0`）永不成立，`_uwc.isTransparent = true` 从未设置到主窗口，UWC 侧的透明设置也全部作用在错误窗口上。20:16 首版（托盘线程即崩、窗口从未创建）反而因此"没事"，纯属因祸得福；LibUniWinC 源码（GitHub kirurobo/UniWindowController `libuniwinc.cpp`）确认枚举回调逻辑：遇到有 `GW_OWNER` 的窗口会转而 attach 其 owner。
+
+**修复**：`PetTrayIcon` 创建托盘窗口时把 `hWndParent` 设为 Unity 主窗口（对顶层窗口即 owner，句柄来自 `PetWindowStyle.MainWindow`，`Init` 时缓存）。此后无论枚举顺序是先遇到托盘窗口（→attach 其 owner=主窗口）还是先遇到主窗口（→直接 attach），都落回主窗口；托盘窗口仍是顶层窗口，`TaskbarCreated` 广播与 Shell_NotifyIcon 回调照常可收。owner 主窗口销毁时 Windows 自动销毁 owned 窗口，WndProc 已处理 `WM_DESTROY` 优雅退出。若 Init 时主窗口尚未就绪（`MainWindow` 为 Zero）会写告警日志 `Tray: owner window not resolved yet`。
+
+**验证**：重建后实机启动，日志恢复 `Window: handle ready, size=(160.00, 200.00)` 与 `DIAG: client=(160.00, 200.00)`（即 UWC 的 `GetClientSize` 作用于主窗口，目标定位正确），同时 `Tray: window created, owner=722368` 与主窗口缓存句柄一致；`GetWindow(tray, GW_OWNER)` 实测返回主窗口。视觉上的透明效果请用户实机确认。构建日志 `verification\tray_owner_fix_build.log`。

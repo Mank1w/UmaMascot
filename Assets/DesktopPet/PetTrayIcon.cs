@@ -190,6 +190,7 @@ namespace DesktopPet
         private static Thread _thread;
         private static IntPtr _hWnd;
         private static IntPtr _hIcon;
+        private static IntPtr _ownerWnd;            // Unity 主窗口；托盘窗口挂为它的 owned 窗口
         private static bool _iconAdded;
         private static uint _taskbarCreated;
         private static string _tooltip = "赛马娘桌宠";
@@ -203,6 +204,9 @@ namespace DesktopPet
             if (_thread != null && _thread.IsAlive) return true;
             if (!string.IsNullOrEmpty(tooltip)) _tooltip = tooltip;
             _shuttingDown = false;
+            _ownerWnd = PetWindowStyle.MainWindow;
+            if (_ownerWnd == IntPtr.Zero)
+                PetLog.Write("Tray: owner window not resolved yet");
             PrepareIcon(icon);
             _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
             try
@@ -326,8 +330,12 @@ namespace DesktopPet
                     PetLog.Write("Tray: RegisterClassEx rc=" + Marshal.GetLastWin32Error());
 
                 // 不带 WS_VISIBLE 的顶层窗口：不可见、不进任务栏，但能收广播消息（任务栏重启）。
+                // 必须挂 owner=Unity 主窗口：LibUniWinC 靠 EnumWindows 取本进程 Z 序第一个窗口来定位
+                // Unity 窗口；无 owner 的新建窗口会进 Z 序顶端、被它误认成操作目标，导致主窗口的
+                // 透明 / 尺寸设置全部落到托盘窗口上（透明底丢失）。设 owner 后其枚举回调会转而
+                // attach owner，任何时序下都落回主窗口。
                 _hWnd = CreateWindowEx(0, ClassName, "UmaDesktopPetTray", 0,
-                    0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+                    0, 0, 0, 0, _ownerWnd, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
                 if (_hWnd == IntPtr.Zero)
                 {
                     PetLog.Write("Tray: CreateWindowEx rc=" + Marshal.GetLastWin32Error());
@@ -335,6 +343,7 @@ namespace DesktopPet
                 }
                 _hIcon = CreateHIcon();
                 AddIcon();
+                PetLog.Write("Tray: window created, owner=" + _ownerWnd);
 
                 MSG msg;
                 while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
