@@ -1,12 +1,14 @@
 using Gallop.Live.Cutt;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using UnityEngine;
+using Gallop.ImageEffect;
 
 namespace Gallop.Live
 {
-    public class Director : MonoBehaviour
+    public partial class Director : MonoBehaviour
     {
         private static Director _instance = null;
         public LiveTimelineControl _liveTimelineControl; //Edited to public
@@ -64,9 +66,31 @@ namespace Gallop.Live
 
         public bool RequireStage = true;
 
+        private bool _lateTimelineAppliedThisFrame;
+
         public Transform MainCameraTransform => _mainCameraTransform;
 
+        /// <summary>
+        /// 当前激活的 Live 主相机对象引用
+        /// </summary>
+        public Camera CurrentMainCamera
+        {
+            get
+            {
+                if (_cameraObjects != null && _activeCameraIndex >= 0 && _activeCameraIndex < _cameraObjects.Length)
+                {
+                    return _cameraObjects[_activeCameraIndex];
+                }
+                return Camera.main;
+            }
+        }
+
         private Transform _mainCameraTransform;
+
+        // 角色色与全局光的 MaterialPropertyBlock 缓存在 Director.CharaColor.cs 中按 renderer 叠加维护。
+
+        private static readonly Dictionary<string, UmaDatabaseEntry> _laserBundleCache
+            = new Dictionary<string, UmaDatabaseEntry>();
 
         public bool isTimelineControlled
         {
@@ -103,9 +127,21 @@ namespace Gallop.Live
                 if (RequireStage)
                 {
                     Debug.Log(live.BackGroundId);
-                    Builder.LoadAssetPath(string.Format(STAGE_PATH, live.BackGroundId), transform);
+
+                    string stagePath = string.Format(STAGE_PATH, live.BackGroundId);
+                    if (UmaViewerMain.Instance.AbList.TryGetValue(stagePath, out var stageEntry) &&
+                        !UmaAssetManager.Exist(stageEntry))
+                    {
+                        // 正常从 LoadLive 进入时已经异步预载；这里仅作为其他入口的同步兜底。
+                        PreloadStageBundlesBeforeInstantiate(live.BackGroundId);
+                    }
+
+                    Builder.LoadAssetPath(stagePath, transform);
+                    
+
                     _liveTimelineControl.StageObjectMap = _stageController.StageObjectMap;
                 }
+
 
                 //Make CharacterObject
 
@@ -143,6 +179,7 @@ namespace Gallop.Live
                 partInfo = new PartEntry(partData.text);
 
             }
+
         }
 
         public void InitializeUI()
@@ -150,9 +187,11 @@ namespace Gallop.Live
             UI = GameObject.Find("LiveUI").GetComponent<LiveViewerUI>();
 
             sliderControl = UI.ProgressBar.GetComponent<SliderControl>();
+            LiveViewerUI.Instance.RecordingUI.SetActive(IsRecordVMD);
+            LiveViewerUI.Instance.RecordingText.text = $"�� Recording...\r\n VMD will be saved in {Path.GetFullPath(Application.dataPath + UnityHumanoidVMDRecorder.FileSavePath)}";
         }
 
-        public void InitializeTimeline(List<LiveCharacterSelect> characters, int mode)
+        public void InitializeTimeline(List<LiveCharacterLoadData> characters, int mode)
         {
             totalTime = _liveTimelineControl.data.timeLength;
 
@@ -191,81 +230,28 @@ namespace Gallop.Live
 
             _liveTimelineControl.OnUpdateFacial += delegate (FacialDataUpdateInfo updateInfo_, float liveTime_, int position)
             {
-                if (position < charaObjs.Count)
+                // 加固边界防御与有效容器断言，彻底杜绝高序号空槽位越界和空指针报错
+                if (position >= 0 && position < CharaContainerScript.Count && CharaContainerScript[position] != null)
                 {
                     var container = CharaContainerScript[position];
-                    container.FaceDrivenKeyTarget.AlterUpdateFacialNew(ref updateInfo_, liveTime_);
-                }
-            };
-
-            _liveTimelineControl.OnUpdateGlobalLight += delegate (ref GlobalLightUpdateInfo updateInfo)
-            {
-                var tmpPos = -(updateInfo.lightRotation * Vector3.forward).normalized;
-                foreach (var locator in _liveTimelineControl.liveCharactorLocators)
-                {
-                    if (locator != null && updateInfo.flags.hasFlag(locator.liveCharaStandingPosition) && locator is LiveTimelineCharaLocator charaLocator)
+                    if (container.FaceDrivenKeyTarget != null)
                     {
-                        var container = charaLocator.UmaContainer;
-                        if (container)
-                        {
-                            MaterialPropertyBlock propertyBlock = new MaterialPropertyBlock();
-                            propertyBlock.SetFloat("_RimShadowRate", updateInfo.globalRimShadowRate);
-                            propertyBlock.SetColor("_RimColor", updateInfo.rimColor);
-                            propertyBlock.SetFloat("_RimStep", updateInfo.rimStep);
-                            propertyBlock.SetFloat("_RimFeather", updateInfo.rimFeather);
-                            propertyBlock.SetFloat("_RimSpecRate", updateInfo.rimSpecRate);
-                            propertyBlock.SetFloat("_RimHorizonOffset", updateInfo.RimHorizonOffset);
-                            propertyBlock.SetFloat("_RimVerticalOffset", updateInfo.RimVerticalOffset);
-                            propertyBlock.SetFloat("_RimHorizonOffset2", updateInfo.RimHorizonOffset2);
-                            propertyBlock.SetFloat("_RimVerticalOffset2", updateInfo.RimVerticalOffset2);
-                            propertyBlock.SetColor("_RimColor2", updateInfo.rimColor2);
-                            propertyBlock.SetFloat("_RimStep2", updateInfo.rimStep2);
-                            propertyBlock.SetFloat("_RimFeather2", updateInfo.rimFeather2);
-                            propertyBlock.SetFloat("_RimSpecRate2", updateInfo.rimSpecRate2);
-                            propertyBlock.SetFloat("_RimShadowRate2", updateInfo.globalRimShadowRate2);
-                            foreach (var renderer in container.Renderers)
-                            {
-                                renderer.SetPropertyBlock(propertyBlock);
-                                foreach(var mat in renderer.materials)
-                                {
-                                    mat.SetFloat("_UseOriginalDirectionalLight", 1);
-                                    mat.SetVector("_OriginalDirectionalLightDir", tmpPos);
-                                }
-                            }
-                        }
+                        container.FaceDrivenKeyTarget.AlterUpdateFacialNew(ref updateInfo_, liveTime_);
                     }
                 }
             };
 
-            _liveTimelineControl.OnUpdateBgColor1 += delegate (ref BgColor1UpdateInfo updateInfo)
-            {
-                foreach (var locator in _liveTimelineControl.liveCharactorLocators)
-                {
-                    var EFlags = (LiveCharaPositionFlag)updateInfo.flags;
-                    if (locator != null && (updateInfo.flags == 0 || EFlags.hasFlag(locator.liveCharaStandingPosition)) && locator is LiveTimelineCharaLocator charaLocator)
-                    {
-                        var container = charaLocator.UmaContainer;
-                        if (container)
-                        {
-                            MaterialPropertyBlock propertyBlock = new MaterialPropertyBlock();
-                            propertyBlock.SetColor("_CharaColor", updateInfo.color);
-                            propertyBlock.SetColor("_ToonDarkColor", updateInfo.toonDarkColor);
-                            propertyBlock.SetColor("_ToonBrightColor", updateInfo.toonBrightColor);
-                            propertyBlock.SetColor("_OutlineColor", updateInfo.outlineColor);
-                            propertyBlock.SetFloat("_Saturation", updateInfo.Saturation);
-                            foreach (var renderer in container.Renderers)
-                            {
-                                renderer.SetPropertyBlock(propertyBlock);
-                            }
-                        }
-                    }
-                }
-            };
+            _liveTimelineControl.OnUpdateGlobalLight += OnUpdateGlobalLight;
+            _liveTimelineControl.OnUpdateBgColor1 += OnUpdateBgColor1;
 
             SetupCharacterLocator();
+            // 在参演马娘组装与定位器就绪后，初始化全局手持道具装配
+            InitializeLiveProps();
             InitializeCamera();
+            InitializeMirrorReflections();
             UpdateMainCamera();
             InitializeMultiCamera(_liveTimelineControl);
+            InitializeMonitorCamera(_liveTimelineControl);
             for (int i = 0; i < kTimelineCameraIndices.Length; i++)
             {
                 int num = kTimelineCameraIndices[i];
@@ -274,6 +260,9 @@ namespace Gallop.Live
                     _liveTimelineControl.SetTimelineCamera(_cameraObjects[num], i);
                 }
             }
+            _liveTimelineControl.OnUpdatePostEffect_BloomDiffusion += OnUpdatePostEffect_BloomDiffusion;
+            _liveTimelineControl.OnUpdateHdrBloom += OnUpdateHdrBloom;
+
 
             _liveTimelineControl.OnUpdateCameraSwitcher += delegate (int cameraIndex_)
             {
@@ -286,6 +275,7 @@ namespace Gallop.Live
                     _activeCameraIndex = kTimelineCameraIndices[cameraIndex_];
                 }
             };
+            
         }
 
         public void InitializeCamera()
@@ -309,24 +299,8 @@ namespace Gallop.Live
             }
         }
 
-        public void InitializeMultiCamera(LiveTimelineControl control)
-        {
-            var cameraCount = control.data.multiCameraSettings.cameraNum;
-            MultiCamera[] cameras = new MultiCamera[cameraCount];
-            var root = new GameObject("MultiCameras");
-            root.transform.SetParent(control.transform);
-            for (int i = 0; i < cameraCount; i++)
-            {
-                var camObj = new GameObject($"MultiCamera_{i}");
-                camObj.transform.SetParent(root.transform);
+        // InitializeMultiCamera 已迁移至 Director.MultiCamera.cs 分部类实现增强版本
 
-                var cam = camObj.AddComponent<MultiCamera>();
-                cam.Initialize();
-                cameras[i] = cam;
-                control.MultiRecordFrames.Add(new List<LiveCameraFrame>());
-            }
-            control.SetMultiCamera(cameras);
-        }
 
         private void UpdateMainCamera()
         {
@@ -347,17 +321,27 @@ namespace Gallop.Live
         private void SetupCharacterLocator()
         {
             if (!_liveTimelineControl) return;
-            for (int i = 0; i < CharaContainerScript.Count; i++)
+            int count = Mathf.Min(CharaContainerScript.Count, 20);
+            for (int i = 0; i < count; i++)
             {
                 var container = CharaContainerScript[i];
-                container.LiveLocator = new LiveTimelineCharaLocator(container);
+                if (container == null) continue;
+
+                if (container.LiveLocator == null)
+                {
+                    container.LiveLocator = new LiveTimelineCharaLocator(container);
+                }
                 container.LiveLocator.liveCharaStandingPosition = (LiveCharaPosition)i;
-                _liveTimelineControl.liveCharactorLocators[i] = container.LiveLocator;
-                container.LiveLocator.liveCharaInitialPosition = container.transform.position;
+                _liveTimelineControl.SetCharactorLocator(i, container.LiveLocator);
+            }
+
+            for (int i = count; i < 20; i++)
+            {
+                _liveTimelineControl.SetCharactorLocator(i, null);
             }
         }
 
-        public void InitializeMusic(int songid, List<LiveCharacterSelect> characters)
+        public void InitializeMusic(int songid, List<LiveCharacterLoadData> characters)
         {
 
             for (int i = 0; i < characters.Count; i++)
@@ -390,6 +374,14 @@ namespace Gallop.Live
 
 
             liveMusic = UmaViewerAudio.ApplySound(string.Format(SONG_PATH, songid), -1);
+
+            // 伴奏音轨缺失检测：当伴奏音轨未下载或列表为空时，通过全局弹窗告知用户，杜绝静默无声播放
+            if (liveMusic == null || liveMusic.sourceList == null || liveMusic.sourceList.Count == 0)
+            {
+                UmaErrorManager.ShowUIMessage(
+                    string.Format("未找到伴奏音轨（MusicId: {0}），请检查伴奏资源或网络下载。", live != null ? live.MusicId : songid),
+                    UIMessageType.Error);
+            }
         }
 
         public void Play()
@@ -426,8 +418,19 @@ namespace Gallop.Live
             _liveTimelineControl.AlterUpdate(_liveCurrentTime);
             if (!_soloMode)
             {
+                LiveFrameProfiler.Begin(LiveFrameProfiler.AudioVocal);
                 UmaViewerAudio.AlterUpdate(_liveCurrentTime, partInfo, liveVocal, sliderControl.is_Outed);
+                LiveFrameProfiler.End(LiveFrameProfiler.AudioVocal);
             }
+        }
+
+        private void ApplyTimelineLateUpdate()
+        {
+            if (_lateTimelineAppliedThisFrame || _liveTimelineControl == null)
+                return;
+
+            _liveTimelineControl.AlterLateUpdate();
+            _lateTimelineAppliedThisFrame = true;
         }
 
         bool isExit;
@@ -437,19 +440,26 @@ namespace Gallop.Live
 
             if (_isLiveSetup)
             {
-                if (Input.GetKeyDown(KeyCode.Escape) || _liveCurrentTime >= totalTime)
+                LiveFrameProfiler.BeginFrame();
+
+                _lateTimelineAppliedThisFrame = false;
+
+                if ((!UmaViewerMain.TryConsumeEscapeForFullScreen() && Input.GetKeyDown(KeyCode.Escape)) || _liveCurrentTime >= totalTime)
                 {
                     ExitLive();
                 }
 
                 if (_syncTime == false)
                 {
-                    if(liveMusic.sourceList.Count == 0)
+                    // 伴奏列表判空保护，杜绝 NullReferenceException
+                    if (liveMusic == null || liveMusic.sourceList == null || liveMusic.sourceList.Count == 0)
                     {
                         _syncTime = true;
                     }
-                    else if (liveMusic.sourceList[0].time > 0.01)
+                    else if (liveMusic.sourceList[0] != null && liveMusic.sourceList[0].time > 0.01f)
                     {
+                        _liveCurrentTime = UI.ProgressBar.value * totalTime;
+                        _liveCurrentTime = Mathf.Clamp(_liveCurrentTime, 0f, Mathf.Max(0f, totalTime - 0.001f));
                         _liveCurrentTime = liveMusic.sourceList[0].time;
                         _syncTime = true;
                     }
@@ -470,7 +480,7 @@ namespace Gallop.Live
 
                         UI.ProgressBar.SetValueWithoutNotify(_liveCurrentTime / totalTime);
                         OnTimelineUpdate(_liveCurrentTime);
-                        _liveTimelineControl.AlterLateUpdate();
+                        ApplyTimelineLateUpdate();
                     }
                     else if (sliderControl.is_Outed)
                     {
@@ -494,6 +504,7 @@ namespace Gallop.Live
                         }
 
                         OnTimelineUpdate(_liveCurrentTime);
+                        ApplyTimelineLateUpdate();
 
                         sliderControl.is_Outed = false;
                         sliderControl.is_Touched = false;
@@ -513,16 +524,29 @@ namespace Gallop.Live
                         }
 
                         OnTimelineUpdate(_liveCurrentTime);
+                        ApplyTimelineLateUpdate();
                     }
                     else
                     {
                         _liveCurrentTime += Time.deltaTime;
                         UI.ProgressBar.SetValueWithoutNotify(_liveCurrentTime / totalTime);
                         OnTimelineUpdate(_liveCurrentTime);
+                        ApplyTimelineLateUpdate();
                     }
                 }
 
                 UpdateMainCamera();
+
+                // 时间轴和主相机都更新完后再同步 Laser Renderer/朝向。
+                // 这样既不会读取上一帧 LaserUpdateInfo，也不会读取上一帧相机姿态。
+                if (_stageController != null)
+                {
+                    LiveFrameProfiler.Begin(LiveFrameProfiler.StageController);
+                    _stageController.AlterUpdateLaserControllers();
+                    LiveFrameProfiler.End(LiveFrameProfiler.StageController);
+                }
+
+                LiveFrameProfiler.EndFrame();
             }
         }
 
@@ -530,8 +554,16 @@ namespace Gallop.Live
         {
             if (_isLiveSetup && _syncTime && !IsRecordVMD)
             {
-                _liveTimelineControl.AlterLateUpdate();
+                ApplyTimelineLateUpdate();
             }
+            
+            if (_enableMirrorReflection && _mirrorRenderInLateUpdate)
+            {
+                UpdateMirrorReflections();
+            }
+
+            // 驱动 URP 兼容的多机位全屏分屏呈现层更新
+            UpdateMultiCameraDisplay();
         }
 
         private void FixedUpdate()
@@ -539,86 +571,7 @@ namespace Gallop.Live
             LiveViewerUI.Instance.UpdateLyrics(_liveCurrentTime);
         }
 
-        DateTime ExitTime;
-        private void ExitLive()
-        {
-            isExit = true;
-            if (_liveTimelineControl.IsRecordVMD)
-            {
-                ExitTime = DateTime.Now;
-                SaveCameraVMD();
-                SaveMultiCameraVMD();
-                SaveCharacterVMD();
-            }
-            UmaSceneController.LoadScene("Version2");
-            UmaAssetManager.UnloadAllBundle(true);
-        }
-
-        private void SaveCharacterVMD()
-        {
-            foreach (var container in CharaContainerScript)
-            {
-                var rootbone = container.transform.Find("Position");
-                if (rootbone.gameObject.TryGetComponent(out UnityHumanoidVMDRecorder recorder))
-                {
-                    if (recorder.IsRecording)
-                    {
-                        recorder.StopRecording();
-                        recorder.SaveLiveVMD(live, ExitTime, $"Live{live.MusicId}_Pos{CharaContainerScript.IndexOf(container)}", Config.Instance.VmdKeyReductionLevel);
-                    }
-                }
-            }
-        }
-
-        private void SaveMultiCameraVMD()
-        {
-            for (int i = 0; i < _liveTimelineControl.data.worksheetList[0].multiCameraPosKeys.Count; i++)
-            {
-                var frames = _liveTimelineControl.MultiRecordFrames[i];
-                frames[0].FovVaild = true;
-                var fov = _liveTimelineControl.data.worksheetList[0].multiCameraPosKeys[i].keys.thisList;
-                fov.ForEach(k =>
-                {
-                    var keyframe = frames.Find(f => f.frameIndex == k.frame);
-                    if (keyframe != null)
-                    {
-                        var index = frames.IndexOf(keyframe);
-                        keyframe.FovVaild = true;
-                        if (index + 1 < frames.Count) frames[index + 1].FovVaild = true;
-                        if (index - 1 > 0) frames[index - 1].FovVaild = true;
-                        if (index - 2 > 0) frames[index - 2].FovVaild = true;
-                        if (index - 3 > 0) frames[index - 3].FovVaild = true;
-                    }
-                });
-
-                UnityCameraVMDRecorder.SaveLiveCameraVMD(live, ExitTime, frames, i);
-            }
-        }
-
-        private void SaveCameraVMD()
-        {
-            var frames = _liveTimelineControl.RecordFrames;
-            frames[0].FovVaild = true;
-            var fov = _liveTimelineControl.data.worksheetList[0].cameraFovKeys.thisList;
-            fov.ForEach(k =>
-            {
-
-                var keyframe = frames.Find(f => f.frameIndex == k.frame);
-                if (keyframe != null)
-                {
-                    var index = frames.IndexOf(keyframe);
-                    keyframe.FovVaild = true;
-                    if (index + 1 < frames.Count) frames[index + 1].FovVaild = true;
-                    if (index - 1 > 0) frames[index - 1].FovVaild = true;
-                    if (index - 2 > 0) frames[index - 2].FovVaild = true;
-                    if (index - 3 > 0) frames[index - 3].FovVaild = true;
-                }
-            });
-
-            UnityCameraVMDRecorder.SaveLiveCameraVMD(live, ExitTime, frames);
-        }
-
-        public static List<UmaDatabaseEntry> GetLiveAllVoiceEntry(int songid, List<LiveCharacterSelect> characters)
+        public static List<UmaDatabaseEntry> GetLiveAllVoiceEntry(int songid, List<LiveCharacterLoadData> characters)
         {
             List<UmaDatabaseEntry> entryList = new List <UmaDatabaseEntry>();
             for (int i = 0; i < characters.Count; i++)
@@ -655,6 +608,229 @@ namespace Gallop.Live
             }
             return entryList;
         }
+        public static List<UmaDatabaseEntry> GetLivePreloadEntries(
+            LiveEntry live,
+            List<LiveCharacterLoadData> characters,
+            bool requireStage)
+        {
+            var result = new List<UmaDatabaseEntry>();
+            if (live == null)
+                return result;
+
+            result.AddRange(GetLiveAllVoiceEntry(live.MusicId, characters));
+
+            var main = UmaViewerMain.Instance;
+            if (main == null || main.AbList == null)
+                return result;
+
+            void AddByKey(string key)
+            {
+                if (main.AbList.TryGetValue(key, out var entry) && entry != null)
+                    result.Add(entry);
+            }
+
+            // Cutt 和歌曲 part 也提前加载，避免进入场景后同步卡顿。
+            AddByKey(string.Format(CUTT_PATH, live.MusicId));
+            AddByKey(string.Format(LIVE_PART_PATH, live.MusicId));
+            AddByKey("livesettings");
+
+            // 预加载当前 Live 所需的角色道具与道具动作资源
+            result.AddRange(CollectLivePropsEntries(live));
+
+            // 补全当前 Live 专属动作资源预载：
+            // 遍历 main.AbList，匹配收集 3d/motion/live/body/son{live.MusicId} 的所有动作包，
+            // 并同时支持收集 3d/motion/live/cutt/son{live.MusicId}（如果存在）。
+            // 确保进入 Live 场景前动作资源包已被全部加入预载列表，杜绝漏加载引发的角色 T-pose。
+            if (live.MusicId > 0)
+            {
+                string bodyMotionPrefix = $"3d/motion/live/body/son{live.MusicId}";
+                string cuttMotionPrefix = $"3d/motion/live/cutt/son{live.MusicId}";
+
+                foreach (var kv in main.AbList)
+                {
+                    UmaDatabaseEntry entry = kv.Value;
+                    if (entry == null || !entry.IsAssetBundle)
+                        continue;
+
+                    // 检查资源 key 相对路径以及 entry.Name 是否匹配该歌曲的动作包前缀
+                    bool isBodyMotion = (kv.Key != null && kv.Key.StartsWith(bodyMotionPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                       (entry.Name != null && entry.Name.StartsWith(bodyMotionPrefix, StringComparison.OrdinalIgnoreCase));
+                    bool isCuttMotion = (kv.Key != null && kv.Key.StartsWith(cuttMotionPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                       (entry.Name != null && entry.Name.StartsWith(cuttMotionPrefix, StringComparison.OrdinalIgnoreCase));
+
+                    if (isBodyMotion || isCuttMotion)
+                    {
+                        result.Add(entry);
+                    }
+                }
+            }
+
+            if (requireStage)
+            {
+                result.AddRange(CollectStageBundleEntries(live, requireStage));
+            }
+
+            return result
+                .Where(e => e != null && !string.IsNullOrEmpty(e.Name))
+                .GroupBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .ToList();
+        }
+
+        /// <summary>
+        /// 收集舞台所需的全部 AssetBundle 资源条目（涵盖专属预制体模型、sourceresources 下的材质贴图包、common 公共天空/荧光棒部件，以及歌曲专属 UVMovie 视频包）
+        /// </summary>
+        public static List<UmaDatabaseEntry> CollectStageBundleEntries(LiveEntry live, bool requireStage)
+        {
+            var result = new List<UmaDatabaseEntry>();
+            if (!requireStage || live == null)
+                return result;
+
+            // 若既没有背景舞台 ID 也没有有效歌曲 ID，则无需收集任何舞台或视频资源
+            if (string.IsNullOrEmpty(live.BackGroundId) && live.MusicId <= 0)
+                return result;
+
+            var main = UmaViewerMain.Instance;
+            if (main == null || main.AbList == null)
+                return result;
+
+            string bgId = live.BackGroundId;
+            bool hasBg = !string.IsNullOrEmpty(bgId);
+
+            // 1. 舞台专属资源路径前缀（模型、预制体、控制器等）
+            string folderPrefix = hasBg ? $"3d/env/live/live{bgId}/" : null;
+            // 2. 舞台专属材质/贴图资源前缀（确保 10147 等舞台天空网格材质 mtl_env_live10147_sky000~014 等全部被加载）
+            string sourcePrefix = hasBg ? $"sourceresources/3d/env/live/live{bgId}/" : null;
+            // 3. 舞台公共部件前缀（如公共天空球 pfb_env_live_cmn_sky002、公共荧光棒控制器等）
+            string commonPrefix = hasBg ? "3d/env/live/common/" : null;
+            // 3.1 舞台公共材质与贴图资源前缀（如公共天空材质 mtl_env_live_cmn_sky*、云层材质 sky_cloud 等）
+            string commonSourcePrefix = hasBg ? "sourceresources/3d/env/live/common/" : null;
+            // 4. 歌曲对应 UVMovie 视频资源前缀（如 1175 的 39 个 gal_uvmovie_1175_001 及分镜纹理包）
+            string uvMoviePrefix = live.MusicId > 0 ? $"live/uvmovie/gal_uvmovie_{live.MusicId}" : null;
+
+            foreach (var kv in main.AbList)
+            {
+                UmaDatabaseEntry entry = kv.Value;
+                if (entry == null || !entry.IsAssetBundle)
+                    continue;
+
+                // 分别检查 key（资源相对路径）和 entry.Name 是否匹配任一舞台、公共材质或 UVMovie 资源前缀
+                bool keyMatches = (folderPrefix != null && kv.Key.StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                  (sourcePrefix != null && kv.Key.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                  (commonPrefix != null && kv.Key.StartsWith(commonPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                  (commonSourcePrefix != null && kv.Key.StartsWith(commonSourcePrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                  (uvMoviePrefix != null && kv.Key.StartsWith(uvMoviePrefix, StringComparison.OrdinalIgnoreCase));
+
+                bool nameMatches = entry.Name != null && (
+                    (folderPrefix != null && entry.Name.StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                    (sourcePrefix != null && entry.Name.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase)) ||
+                    (commonPrefix != null && entry.Name.StartsWith(commonPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                    (commonSourcePrefix != null && entry.Name.StartsWith(commonSourcePrefix, StringComparison.OrdinalIgnoreCase)) ||
+                    (uvMoviePrefix != null && entry.Name.StartsWith(uvMoviePrefix, StringComparison.OrdinalIgnoreCase)));
+
+                if (keyMatches || nameMatches)
+                    result.Add(entry);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 在实例化舞台前同步预载舞台与 UVMovie 资源的兜底方法（用于非标准 LoadLive 入口）
+        /// </summary>
+        private void PreloadStageBundlesBeforeInstantiate(string bgId)
+        {
+            var main = UmaViewerMain.Instance;
+            if (main == null || main.AbList == null)
+                return;
+
+            // 获取当前 Director 实例的 live 数据以提取歌曲对应的 UVMovie 前缀
+            LiveEntry currentLive = live ?? instance?.live;
+            string uvMoviePrefix = (currentLive != null && currentLive.MusicId > 0)
+                ? $"live/uvmovie/gal_uvmovie_{currentLive.MusicId}"
+                : null;
+
+            bool hasBg = !string.IsNullOrEmpty(bgId);
+            if (!hasBg && string.IsNullOrEmpty(uvMoviePrefix))
+                return;
+
+            // 同步兜底路径匹配专属舞台、sourceresources 材质包、common 公共部件、公共材质包以及当前歌曲的 UVMovie
+            string folderPrefix = hasBg ? $"3d/env/live/live{bgId}/" : null;
+            string sourcePrefix = hasBg ? $"sourceresources/3d/env/live/live{bgId}/" : null;
+            string commonPrefix = hasBg ? "3d/env/live/common/" : null;
+            string commonSourcePrefix = hasBg ? "sourceresources/3d/env/live/common/" : null;
+            var required = new List<UmaDatabaseEntry>();
+
+            foreach (var kv in main.AbList)
+            {
+                UmaDatabaseEntry entry = kv.Value;
+                if (entry == null || !entry.IsAssetBundle)
+                    continue;
+
+                // 同样匹配舞台专属模型、材质包、公共部件、公共材质包以及当前歌曲的 UVMovie 资源
+                bool keyMatches = (folderPrefix != null && kv.Key.StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                  (sourcePrefix != null && kv.Key.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                  (commonPrefix != null && kv.Key.StartsWith(commonPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                  (commonSourcePrefix != null && kv.Key.StartsWith(commonSourcePrefix, StringComparison.OrdinalIgnoreCase)) ||
+                                  (uvMoviePrefix != null && kv.Key.StartsWith(uvMoviePrefix, StringComparison.OrdinalIgnoreCase));
+
+                bool nameMatches = entry.Name != null && (
+                    (folderPrefix != null && entry.Name.StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                    (sourcePrefix != null && entry.Name.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase)) ||
+                    (commonPrefix != null && entry.Name.StartsWith(commonPrefix, StringComparison.OrdinalIgnoreCase)) ||
+                    (commonSourcePrefix != null && entry.Name.StartsWith(commonSourcePrefix, StringComparison.OrdinalIgnoreCase)) ||
+                    (uvMoviePrefix != null && entry.Name.StartsWith(uvMoviePrefix, StringComparison.OrdinalIgnoreCase)));
+
+                if (keyMatches || nameMatches)
+                    required.AddRange(UmaAssetManager.SearchAB(main, entry));
+            }
+
+            // 兜底路径也只做“新增加载”，不调用任何 Unload；依赖去重后每个只处理一次。
+            foreach (UmaDatabaseEntry entry in required
+                         .Where(e => e != null && !string.IsNullOrEmpty(e.Name))
+                         .GroupBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+                         .Select(g => g.First()))
+            {
+                UmaAssetManager.LoadAssetBundle(
+                    entry,
+                    neverUnload: false,
+                    isRecursive: false);
+            }
+
+            Debug.Log($"[StagePreloadFallback] bgId={bgId}, musicId={currentLive?.MusicId}, bundles={required.Count}");
+        }
+        /// <summary>
+        /// 安全停止并释放正在播放的伴奏与角色人声音轨
+        /// </summary>
+        public void CleanupAudio()
+        {
+            if (liveMusic != null)
+            {
+                UmaViewerAudio.Stop(liveMusic);
+            }
+
+            if (liveVocal != null)
+            {
+                foreach (var vocal in liveVocal)
+                {
+                    UmaViewerAudio.Stop(vocal);
+                }
+                liveVocal.Clear();
+            }
+        }
+
+        private void OnDestroy()
+        {
+            CleanupAudio();
+            UnbindTimelineEvents();
+            CleanupMultiCamera();
+            CleanupMonitorCamera();
+            ClearLiveProps();
+
+            if (_instance == this)
+                _instance = null;
+        }
     }
 
 }
+

@@ -1,15 +1,7 @@
-﻿using Gallop;
-using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
+﻿using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
-using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
-using Debug = UnityEngine.Debug;
 
 public class PageManager : MonoBehaviour
 {
@@ -61,6 +53,25 @@ public class PageManager : MonoBehaviour
         }
     }
 
+    public void RemoveEntry(Entry entry)
+    {
+        if (!ScrollRect) return;
+
+        if (SearchText)
+            SearchText.text = "";
+        Entries.Remove(entry);
+        totalPage = Mathf.CeilToInt(Entries.Count / (float)ShowCount);
+        if (currentPage > totalPage - 1)
+        {
+            currentPage = Mathf.Max(totalPage - 1, 0);
+            LoadPage(currentPage);
+        }
+        else
+        {
+            ((Text)PageText.placeholder).text = $"{currentPage + 1} / {totalPage}";
+        }
+    }
+
     public void ResetCtrl()
     {
         totalPage = 0;
@@ -87,6 +98,14 @@ public class PageManager : MonoBehaviour
             if (start + i >= entries.Count) break;
             var entry = entries[start + i];
             var container = Instantiate(ContainerPrefab, ScrollRect.content).GetComponent<UmaUIContainer>();
+            if (entry.EnablePressScaleFeedback)
+            {
+                UIPressScaleFeedback.AddTo(container.gameObject);
+            }
+            if (entry.UseLocalizedText)
+            {
+                container.UseLocalizedText();
+            }
             container.Name = container.name = entry.Name;
             if (entry.FontSize > 0) 
             {
@@ -158,7 +177,8 @@ public class PageManager : MonoBehaviour
         public string Name;
         public int FontSize;
         public Sprite Sprite;
+        public bool UseLocalizedText;
+        public bool EnablePressScaleFeedback;
         public UnityEngine.Events.UnityAction<UmaUIContainer> OnClick;
     }
 }
-

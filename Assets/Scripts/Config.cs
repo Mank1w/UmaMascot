@@ -1,15 +1,44 @@
-﻿using System;
+using Newtonsoft.Json;
+using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using UnityEngine;
 
 public class Config
 {
-    public static string configPath = Application.dataPath + "/../Config.json";
-    public static Config Instance;
+    public static string configPath = GetConfigPath();
+    private static Config _instance;
+    /// <summary>
+    /// 全局配置单例。在域重载后若为空会自动触发 new Config() 反序列化重建。
+    /// </summary>
+    public static Config Instance
+    {
+        get
+        {
+            if (_instance == null)
+            {
+                new Config();
+            }
+            return _instance;
+        }
+        set => _instance = value;
+    }
     public string Version = "";
 
-    public string LanguageTip = "Affects Uma names on the list. Language options: 0 - En, 1 - Jp";
+    public string DBBaseKeyTip = "Base key to read game database files";
+    public string DBBaseKeyText;
+
+    public string DBKeyTip = "Key to read game database files";
+    public string DBKeyText;
+
+    public string GlobalDBKeyTip = "Key to read game database files (for Global)";
+    public string GlobalDBKeyText;
+
+    public string ABKeyTip = "Key to read asset bundles";
+    public string ABKeyText;
+
+    public string LanguageTip = "Affects Uma names on the list. Language options: 0 - En, 1 - Jp, 2 - Simplified Chinese";
     public Language Language = Language.En;
 
     public string RegionTip = "Game region. Region options: 0 - Global, 1 - Japan";
@@ -29,6 +58,11 @@ public class Config
 
     public string AntiAliasingTip = "Display, screenshot antialiasing level. 0 - no AA, 1 - 2x MSAA, 2 - 4x MSAA, 3 - 8x MSAA";
     public int AntiAliasing = 2;
+
+    public string TargetFrameRateTip = "Limits application frame rate. Available values: 60, 30";
+    public int TargetFrameRate = 60;
+
+    public bool RegionDetectionPassed = false;
 
     public string VmdMorphConvertSettingTip = "The mapping of MMD mprphs to UMA mprphs during VMD recording, multiple UMA expression weights will be combined (not exceeding 1)";
     public List<MorphConvertConfig> VmdMorphConvertSetting = new List<MorphConvertConfig>
@@ -92,9 +126,45 @@ public class Config
         new MorphConvertConfig("口横狭い", new string[] { "Mouth_55_0" })
     };
 
+    [NonSerialized]
+    public byte[] DBBaseKey = new byte[]
+    {
+        0xF1, 0x70, 0xCE, 0xA4, 0xDF, 0xCE, 0xA3, 0xE1,
+        0xA5, 0xD8, 0xC7, 0x0B, 0xD1, 0x00, 0x00, 0x00
+    };
+
+    [NonSerialized]
+    public byte[] DBKey = new byte[]
+    {
+        0x6D, 0x5B, 0x65, 0x33, 0x63, 0x36,
+        0x63, 0x25, 0x54, 0x71, 0x2D, 0x73,
+        0x50, 0x53, 0x63, 0x38, 0x6D, 0x34,
+        0x37, 0x7B, 0x35, 0x63, 0x70, 0x23,
+        0x37, 0x34, 0x53, 0x29, 0x73, 0x43,
+        0x36, 0x33
+    };
+
+    [NonSerialized]
+    public byte[] GlobalDBKey = new byte[]
+    {
+        0x36, 0x23, 0x6b, 0x4c, 0x2a, 0x39,
+        0x21, 0x75, 0x52, 0x26, 0x32, 0x76,
+        0x25, 0x50, 0x3f, 0x35, 0x5d, 0x77,
+        0x58, 0x6d, 0x40, 0x71, 0x38, 0x5e,
+        0x4c, 0x31, 0x28, 0x74, 0x29, 0x59,
+        0x37, 0x24, 0x53
+    };
+
+    [NonSerialized]
+    public byte[] ABKey = new byte[]
+    {
+        0x53, 0x2B, 0x46, 0x31, 0xE4, 0xA7, 0xB9, 0x47, 0x3E, 0x7C, 0xFB
+    };
+
 
     public Config()
     {
+        configPath = GetConfigPath();
         Version = Application.version;
 
         MainPath = $@"{Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + "Low"}\Cygames\umamusume";
@@ -103,12 +173,15 @@ public class Config
             WorkMode = WorkMode.Standalone;
             DownloadMissingResources = true;
             MainPath = Application.persistentDataPath;
-            Instance = this;
+            _instance = this;
             return;
         }
 
         if (!File.Exists(configPath))
         {
+            DBBaseKeyText = ByteArrayToHex(DBBaseKey);
+            DBKeyText = ByteArrayToHex(DBKey);
+            ABKeyText = ByteArrayToHex(ABKey);
             File.WriteAllText(configPath, JsonUtility.ToJson(this, true));
         }
         else
@@ -116,20 +189,54 @@ public class Config
             try
             {
                 JsonUtility.FromJsonOverwrite(File.ReadAllText(configPath), this);
+
+                if (string.IsNullOrEmpty(DBBaseKeyText))
+                {
+                    DBBaseKeyText = ByteArrayToHex(DBBaseKey);
+                }
+                else
+                {
+                    DBBaseKey = HexToByteArray(DBBaseKeyText);
+                }
+                if (string.IsNullOrEmpty(DBKeyText))
+                {
+                    DBKeyText = ByteArrayToHex(DBKey);
+                }
+                else
+                {
+                    DBKey = HexToByteArray(DBKeyText);
+                }
+                if (string.IsNullOrEmpty(ABKeyText))
+                {
+                    ABKeyText = ByteArrayToHex(ABKey);
+                }
+                else
+                {
+                    ABKey = HexToByteArray(ABKeyText);
+                }
+                if (string.IsNullOrEmpty(GlobalDBKeyText))
+                {
+                    GlobalDBKeyText = ByteArrayToHex(GlobalDBKey);
+                } else
+                {
+                    GlobalDBKey = HexToByteArray(GlobalDBKeyText);
+                }
                 File.WriteAllText(configPath, JsonUtility.ToJson(this, true));
             }
             catch (Exception ex)
             {
-                UmaViewerUI.Instance.ShowMessage("Config load error. Using default. " + ex.Message, UIMessageType.Error);
-                MainPath = $@"{Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + "Low"}\Cygames\umamusume";
-            }
-            if(!Directory.Exists(MainPath))
-            {
+                if (UmaViewerUI.Instance != null)
+                {
+                    UmaViewerUI.Instance.ShowMessage("Config load error. Using default. " + ex.Message, UIMessageType.Error);
+                }
+                else
+                {
+                    Debug.LogError("Config load error. Using default. " + ex.Message);
+                }
                 MainPath = $@"{Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + "Low"}\Cygames\umamusume";
             }
         }
-
-        Instance = this;
+        _instance = this;
     }
 
     public void UpdateConfig(bool requireRestart)
@@ -137,15 +244,56 @@ public class Config
         File.WriteAllText(configPath, JsonUtility.ToJson(this, true));
         if (requireRestart)
         {
-            UmaViewerUI.Instance.ShowMessage("The configuration has changed. Please restart the application.", UIMessageType.Default);
+            UmaViewerUI.Instance?.ShowMessage("The configuration has changed. Please restart the application.", UIMessageType.Default);
         }
+    }
+
+    public int GetTargetFrameRate()
+    {
+        return TargetFrameRate == 30 ? 30 : 60;
+    }
+
+    private static string GetConfigPath()
+    {
+        if (Application.isMobilePlatform)
+        {
+            return Path.Combine(Application.persistentDataPath, "Config.json");
+        }
+        return Application.dataPath + "/../Config.json";
+    }
+
+    private string ByteArrayToHex(byte[] byteArray)
+    {
+        if (byteArray == null) return string.Empty;
+
+        StringBuilder sb = new StringBuilder(byteArray.Length * 2);
+        foreach (byte b in byteArray)
+        {
+            sb.AppendFormat("{0:X2}", b);
+        }
+        return sb.ToString();
+    }
+
+    private byte[] HexToByteArray(string hex)
+    {
+        if (string.IsNullOrEmpty(hex) || hex.Length % 2 != 0)
+            return new byte[0];
+
+        byte[] result = new byte[hex.Length / 2];
+        for (int i = 0; i < result.Length; i++)
+        {
+            string byteString = hex.Substring(i * 2, 2);
+            result[i] = byte.Parse(byteString, System.Globalization.NumberStyles.HexNumber);
+        }
+        return result;
     }
 }
 
 public enum Language
 {
-    En,
-    Jp
+    En = 0,
+    Jp = 1,
+    Cn = 2
 }
 
 public enum Region

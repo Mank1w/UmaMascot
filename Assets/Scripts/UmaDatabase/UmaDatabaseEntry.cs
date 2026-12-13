@@ -1,8 +1,7 @@
-﻿using System.IO;
-using UnityEngine;
-using System.Linq;
-using System.Collections.Generic;
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using Object = UnityEngine.Object;
 
 public class UmaDatabaseEntry
@@ -12,6 +11,45 @@ public class UmaDatabaseEntry
     public string Url;
     public string Checksum;
     public string Prerequisites;
+    public long Key;
+    private byte[] fKey;
+
+    public bool IsEncrypted => Key != 0;
+
+    [NonSerialized]
+    public List<UmaDatabaseEntry> CachedPrerequisites = null;
+
+    public byte[] FKey
+    {
+        get
+        {
+            if (fKey == null && IsEncrypted)
+            {
+                var baseKeys = Config.Instance.ABKey;
+                int baseLen = baseKeys.Length;
+
+                var keys = new byte[baseLen * 8];
+
+                byte[] keyBytes = BitConverter.GetBytes(Key);
+                if (!BitConverter.IsLittleEndian)
+                {
+                    Array.Reverse(keyBytes);
+                }
+                for (int i = 0; i < baseLen; ++i)
+                {
+                    byte b = baseKeys[i];
+                    int baseOffset = i << 3; // i * 8
+                    for (int j = 0; j < 8; ++j)
+                    {
+                        keys[baseOffset + j] = (byte)(b ^ keyBytes[j]);
+                    }
+                }
+
+                fKey = keys;
+            }
+            return fKey;
+        }
+    }
 
     public string FilePath
     {
@@ -43,25 +81,23 @@ public class UmaDatabaseEntry
 
     public T Get<T>(bool withDependencies = true)
     {
-        UmaAssetManager.LoadAssetBundle(this, isRecursive: withDependencies);
-        Object asset = UmaAssetManager.Get(this).LoadAllAssets().FirstOrDefault(a=>a.GetType() == typeof(T));
+        Object asset = UmaAssetManager.LoadAssetBundle(this, isRecursive: withDependencies)
+            .LoadAllAssets().FirstOrDefault(a=>a.GetType() == typeof(T));
         return (T)System.Convert.ChangeType(asset, typeof(T));
     }
 
     public IEnumerable<T> GetAll<T>(bool withDependencies = true)
     {
-        UmaAssetManager.LoadAssetBundle(this, isRecursive: withDependencies);
-        IEnumerable<Object> assets = UmaAssetManager.Get(this).LoadAllAssets().Where(a => a.GetType() == typeof(T));
+        IEnumerable<Object> assets = UmaAssetManager.LoadAssetBundle(this, isRecursive: withDependencies)
+            .LoadAllAssets().Where(a => a.GetType() == typeof(T));
         return assets.Select(asset => (T)System.Convert.ChangeType(asset, typeof(T)));
     }
 
     //TODO Make it async
     public static void DownloadAsset(UmaDatabaseEntry entry)
     {
-        UmaViewerDownload.DownloadAssetSync(entry, delegate (string msg, UIMessageType type)
-        {
-            UmaViewerUI.Instance.ShowMessage(msg, type);
-        });
+        // 异常诊断与错误提示统一由 UmaErrorManager 进行处理与频控
+        UmaViewerDownload.DownloadAssetSync(entry);
     }
 
 }

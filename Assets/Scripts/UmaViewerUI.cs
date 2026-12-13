@@ -9,10 +9,28 @@ using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.Rendering;
 using UnityEngine.UI;
+//修改(载入通用服装ColorSet相关)(保存当前选中的颜色配置到TXT文件)
+using System.Text;
 
 public class UmaViewerUI : MonoBehaviour
 {
-    public static UmaViewerUI Instance;
+    private static UmaViewerUI _instance;
+    /// <summary>
+    /// 全局 UI 单例。支持在 Unity 域重载（Hotreload）静态引用丢失后自动在当前场景中找回活跃实例自愈。
+    /// </summary>
+    public static UmaViewerUI Instance
+    {
+        get
+        {
+            if (_instance == null)
+            {
+                _instance = FindObjectOfType<UmaViewerUI>();
+            }
+            return _instance;
+        }
+        set => _instance = value;
+    }
+
     private UmaViewerMain Main => UmaViewerMain.Instance;
     private UmaViewerBuilder Builder => UmaViewerBuilder.Instance;
 
@@ -42,9 +60,14 @@ public class UmaViewerUI : MonoBehaviour
     public ScrollRect SceneList;
     public PageManager ScenePageCtrl;
     public ScrollRect MessageScrollRect;
-    public Text MessageText;
+    public TextMeshProUGUI MessageText;
     public PoseManager PoseManager;
     public HandleManager HandleManager;
+
+
+    //修改(载入通用服装ColorSet相关)
+    public ScrollRect DressColorSetList;
+
 
     [Header("lists")]
     public ScrollRect EmotionList;
@@ -61,6 +84,24 @@ public class UmaViewerUI : MonoBehaviour
     public ScrollRect NormalSubSoundList;
     public PageManager NormalSoundCtrl;
 
+    [Header("jukebox ui resources")]
+    public Button JukeboxButton;
+    public JukeboxSelectionView JukeboxPanel;
+
+    private GameObject JukeboxSoundPanel;
+    private ScrollRect JukeboxSoundList;
+    private Image JukeboxSelectedJacket;
+    private GameObject JukeboxSelectedPlaceholder;
+    private Text JukeboxSelectedInfo;
+    private Toggle JukeboxShortVersionToggle;
+    private Toggle JukeboxGameSizeVersionToggle;
+    private UmaUIContainer JukeboxMusicItemPrefab;
+    private JukeboxMusicSelect JukeboxSelectedItem;
+    private MasterJukeboxMusicData.JukeboxMusicData JukeboxSelectedMusic;
+    private bool JukeboxUseGameSize;
+    private bool JukeboxListLoaded;
+    private bool JukeboxListLoading;
+
     [Header("pose mode")]
     public Transform HandlesPanel;
 
@@ -75,6 +116,7 @@ public class UmaViewerUI : MonoBehaviour
     public Image LiveSelectImage;
     public Text LiveSelectInfoText;
     private LiveEntry currentLive;
+    public LiveEntry CurrentLive => currentLive;
 
     [Header("settings")]
     public UISettingsCamera CameraSettings;
@@ -102,6 +144,12 @@ public class UmaViewerUI : MonoBehaviour
     public bool LiveTime = false;
     public bool isRecordVMD;
     public bool isRequireStage = true;
+
+
+    //修改(Live演出的显隐控制和位置变换相关)
+    public bool isControlMode = true;
+
+
     public Dropdown LiveRecoedToggle;
     public int LiveMode = 1;
 
@@ -109,15 +157,17 @@ public class UmaViewerUI : MonoBehaviour
 
     private void Awake()
     {
-        Instance = this;
+        _instance = this;
     }
 
     private void Start()
     {
         OtherSettings.ApplySettings();
+        SetupJukeboxSoundUI();
         CameraSettings.AAModeDropdown.SetValueWithoutNotify(Config.Instance.AntiAliasing);
         AssetSettings.LoadedAssetsClear();
         UmaAssetManager.OnLoadedBundleUpdate += AssetSettings.LoadedAssetsAdd;
+        UmaAssetManager.OnLoadedBundleRemove += AssetSettings.LoadedAssetsRemove;
         UmaAssetManager.OnLoadedBundleClear += AssetSettings.LoadedAssetsClear;
         
         PoseManager.LoadLocalPoseFiles();
@@ -125,27 +175,35 @@ public class UmaViewerUI : MonoBehaviour
         canvasScaler.referenceResolution = new Vector2(1280, 720);
 #endif
         StartCoroutine(ApplyGraphicsSettings());
+        InitLivePreviewUI();
     }
 
     private void OnDestroy()
     {
+        if (_instance == this)
+        {
+            _instance = null;
+        }
+
         UmaAssetManager.OnLoadedBundleUpdate -= AssetSettings.LoadedAssetsAdd;
+        UmaAssetManager.OnLoadedBundleRemove -= AssetSettings.LoadedAssetsRemove;
         UmaAssetManager.OnLoadedBundleClear -= AssetSettings.LoadedAssetsClear;
     }
 
     private void Update()
     {
-        if (Builder.CurrentAudioSources.Count > 0 && Builder.CurrentAudioSources[0])
+        // 防御性检查：热重载或跨场景过渡期间 Builder 或 AudioSettings 可能尚未就绪或已被释放
+        if (Builder != null && Builder.CurrentAudioSources != null && Builder.CurrentAudioSources.Count > 0 && Builder.CurrentAudioSources[0])
         {
             AudioSource MianSource = Builder.CurrentAudioSources[0];
-            if (MianSource.clip)
+            if (MianSource.clip && AudioSettings != null)
             {
                 AudioSettings.UpdateTrack(MianSource);
             }
         }
 
-        var umaContainer = Builder.CurrentUMAContainer;
-        if (umaContainer != null && umaContainer.OverrideController != null)
+        var umaContainer = Builder?.CurrentUMAContainer;
+        if (umaContainer != null && umaContainer.OverrideController != null && AnimationSettings != null)
         {
             AnimationSettings.UpdateAnimationInfo(umaContainer);
         }
@@ -156,7 +214,19 @@ public class UmaViewerUI : MonoBehaviour
     {
         yield return 0;
         CameraSettings.ChangeAntiAliasing(Config.Instance.AntiAliasing);
-        GraphicsSettings.renderPipelineAsset = Config.Instance.Region == Region.Global ? null : UmaViewerMain.Instance.DefaultRenderPipeline;
+
+        var cameraHelperMaterial = CameraOrbit.instance.CameraTargetHelper.GetComponent<Renderer>().sharedMaterial;
+        if (Config.Instance.Region == Region.Global)
+        {
+            GraphicsSettings.renderPipelineAsset = null;
+            cameraHelperMaterial.shader = Shader.Find("Standard");
+        }
+        else
+        {
+            GraphicsSettings.renderPipelineAsset = UmaViewerMain.Instance.DefaultRenderPipeline;
+            cameraHelperMaterial.shader = Shader.Find("Universal Render Pipeline/Lit");
+
+        }
     }
 
     public void HighlightChildImage(Transform mainObject, UmaUIContainer child)
@@ -198,7 +268,10 @@ public class UmaViewerUI : MonoBehaviour
         {
             var charaInstance = chara;
 
-            var container3 = Instantiate(UmaContainerPrefab, CharactersList.content).GetComponent<UmaUIContainer>();
+            var container3 = Instantiate(UmaContainerPrefab,CharactersList.content).GetComponent<UmaUIContainer>();
+            UIPressScaleFeedback.AddTo(container3.gameObject);
+            container3.UseLocalizedText();
+            container3.Id = chara.Id.ToString();
             container3.Name = container3.name = chara.Id + " " + chara.GetName();
             container3.Button.onClick.AddListener(() =>
             {
@@ -212,7 +285,13 @@ public class UmaViewerUI : MonoBehaviour
                 container3.Image.enabled = true;
             }
 
-            var container4 = Instantiate(UmaContainerPrefab, AnimationSetList.content).GetComponent<UmaUIContainer>();
+            // 向 Live 音轨管理器注册角色卡片映射
+            LiveVocalSelectManager.Instance.RegisterCharacterItem(chara.Id, container3);
+
+            var container4 = Instantiate(UmaContainerPrefab,AnimationSetList.content).GetComponent<UmaUIContainer>();
+
+            container4.UseLocalizedText();
+
             container4.Name = container4.name = chara.Id + " " + chara.GetName();
             container4.Button.onClick.AddListener(() =>
             {
@@ -234,6 +313,8 @@ public class UmaViewerUI : MonoBehaviour
             var pageentry = new PageManager.Entry();
 
             pageentry.Name = chara.GetName();
+            pageentry.UseLocalizedText = true;
+            pageentry.EnablePressScaleFeedback = true;
             pageentry.OnClick = (container) =>
             {
                 HighlightChildImage(MobCharactersList.content, container);
@@ -261,8 +342,11 @@ public class UmaViewerUI : MonoBehaviour
         foreach (var chara in Main.Characters.OrderBy(c => c.Id))
         {
             var charaInstance = chara;
-            var container2 = Instantiate(UmaContainerPrefab, MiniCharactersList.content).GetComponent<UmaUIContainer>();
+            var container2 = Instantiate(UmaContainerPrefab,MiniCharactersList.content).GetComponent<UmaUIContainer>();
+            UIPressScaleFeedback.AddTo(container2.gameObject);
+            container2.UseLocalizedText();
             container2.Name = container2.name = chara.Id + " " + chara.GetName();
+            
             container2.Button.onClick.AddListener(() =>
             {
                 HighlightChildImage(MiniCharactersList.content, container2);
@@ -276,6 +360,7 @@ public class UmaViewerUI : MonoBehaviour
             }
 
             var container3 = Instantiate(UmaContainerPrefab, MiniAnimationSetList.content).GetComponent<UmaUIContainer>();
+            container3.UseLocalizedText();
             container3.Name = container3.name = chara.Id + " " + chara.GetName();
             container3.Button.onClick.AddListener(() =>
             {
@@ -370,6 +455,9 @@ public class UmaViewerUI : MonoBehaviour
         action(UmaContainerSliderPrefab, target, targetMorph, OtherList);
     }
 
+
+
+    //修改(Mini角色表情滑条修复)
     public void LoadFacialPanelsMini(Material Eye, Material MayuL, Material MayuR, Material Mouth)
     {
         currentFaceDrivenKeyTarget = null;
@@ -385,24 +473,37 @@ public class UmaViewerUI : MonoBehaviour
             container.Name = name;
             container.Slider.wholeNumbers = true;
             container.Slider.value = 0;
-            container.Slider.maxValue = 15;
+
+            if (type == 0)
+                container.Slider.maxValue = 18;
+            else if (type == 1)
+                container.Slider.maxValue = 14;
+            else if (type == 2)
+                container.Slider.maxValue = 14;
+            else if (type == 3)
+                container.Slider.maxValue = 8;
+
             container.Slider.minValue = 0;
             container.Slider.onValueChanged.AddListener((a) =>
             {
                 var val = Convert.ToInt32(a);
                 if (type == 0)
                 {
-                    mat.mainTextureOffset = new Vector2(0.25f * (val % 4), -0.25f * (val / 4));
+                    mat.mainTextureOffset = new Vector2(0.25f * (val % 4), -0.125f * (val / 4));
                 }
                 else if (type == 1)
                 {
                     var vector = mat.GetVector("_UVOffset");
-                    mat.SetVector("_UVOffset", new Vector4(0.25f * (val % 4), -0.25f * (val / 4), vector.z, vector.w));
+                    mat.SetVector("_UVOffset", new Vector4(0.25f * (val % 4), -0.125f * (val / 4), vector.z, vector.w));
                 }
                 else if (type == 2)
                 {
                     var vector = mat.GetVector("_UVOffset");
-                    mat.SetVector("_UVOffset", new Vector4(vector.x, vector.y, 0.25f * (val % 4), -0.25f * (val / 4)));
+                    mat.SetVector("_UVOffset", new Vector4(vector.x, vector.y, 0.25f * (val % 4), -0.125f * (val / 4)));
+                }
+                else if (type == 3)
+                {
+                    mat.mainTextureOffset = new Vector2(0.25f * (val % 4), -0.25f * (val / 4));
                 }
             });
         });
@@ -410,9 +511,11 @@ public class UmaViewerUI : MonoBehaviour
         action(EyeList, "Eye_L_Select", Eye, 2);
         action(EyeList, "Eye_R_Select", Eye, 1);
         action(MouthList, "Mouth_Select", Mouth, 0);
-        action(EyeBrowList, "Mayu_L_Select", MayuL, 0);
-        action(EyeBrowList, "Mayu_R_Select", MayuR, 0);
+        action(EyeBrowList, "Mayu_L_Select", MayuL, 3);
+        action(EyeBrowList, "Mayu_R_Select", MayuR, 3);
     }
+
+
 
     public void UpdateFacialPanels()
     {
@@ -485,10 +588,260 @@ public class UmaViewerUI : MonoBehaviour
         NormalSoundCtrl.Initialize(pageentrys, NormalSoundList);
     }
 
+    private void SetupJukeboxSoundUI()
+    {
+        if (JukeboxButton == null || JukeboxPanel == null || JukeboxPanel.SongItemPrefab == null)
+        {
+            Debug.LogWarning(
+                "[UmaViewerUI] Assign JukeboxButton, JukeboxPanel and its SongItemPrefab in the Inspector.");
+            return;
+        }
+
+        if (JukeboxPanel.CloseButton == null ||
+            JukeboxPanel.ShortVersionToggle == null ||
+            JukeboxPanel.GameSizeVersionToggle == null ||
+            JukeboxPanel.SelectedJacket == null ||
+            JukeboxPanel.SelectedInfo == null ||
+            JukeboxPanel.SongList == null ||
+            JukeboxPanel.SongList.content == null ||
+            JukeboxPanel.SongItemPrefab.Button == null ||
+            JukeboxPanel.SongItemPrefab.Image == null)
+        {
+            Debug.LogWarning("[UmaViewerUI] JukeboxPanel has missing Inspector references.");
+            return;
+        }
+
+        JukeboxSoundPanel = JukeboxPanel.gameObject;
+        JukeboxSoundList = JukeboxPanel.SongList;
+        JukeboxSelectedJacket = JukeboxPanel.SelectedJacket;
+        JukeboxSelectedPlaceholder = JukeboxPanel.SelectedJacketPlaceholder;
+        JukeboxSelectedInfo = JukeboxPanel.SelectedInfo;
+        JukeboxShortVersionToggle = JukeboxPanel.ShortVersionToggle;
+        JukeboxGameSizeVersionToggle = JukeboxPanel.GameSizeVersionToggle;
+        JukeboxMusicItemPrefab = JukeboxPanel.SongItemPrefab;
+
+        JukeboxButton.onClick.AddListener(OpenJukeboxSoundPanel);
+        JukeboxPanel.CloseButton.onClick.AddListener(CloseJukeboxSoundPanel);
+        JukeboxShortVersionToggle.onValueChanged.AddListener(OnJukeboxShortVersionChanged);
+        JukeboxGameSizeVersionToggle.onValueChanged.AddListener(OnJukeboxGameSizeVersionChanged);
+        JukeboxShortVersionToggle.SetIsOnWithoutNotify(true);
+        JukeboxGameSizeVersionToggle.SetIsOnWithoutNotify(false);
+        JukeboxSoundPanel.SetActive(false);
+        RefreshJukeboxVersionUI();
+    }
+
+    private void OpenJukeboxSoundPanel()
+    {
+        JukeboxButton.interactable = false;
+        JukeboxSoundPanel.transform.SetAsLastSibling();
+        JukeboxSoundPanel.SetActive(true);
+        LoadJukeboxSoundPanels();
+    }
+
+    private void CloseJukeboxSoundPanel()
+    {
+        if (JukeboxSoundPanel != null)
+            JukeboxSoundPanel.SetActive(false);
+        if (JukeboxButton != null)
+            JukeboxButton.interactable = true;
+    }
+
+    private IEnumerator PopulateJukeboxGrid(List<MasterJukeboxMusicData.JukeboxMusicData> musicEntries)
+    {
+        for (int i = JukeboxSoundList.content.childCount - 1; i >= 0; i--)
+            Destroy(JukeboxSoundList.content.GetChild(i).gameObject);
+
+        for (int i = 0; i < musicEntries.Count; i++)
+        {
+            if (JukeboxSoundPanel == null || JukeboxSoundList == null)
+                yield break;
+
+            MasterJukeboxMusicData.JukeboxMusicData music = musicEntries[i];
+            Sprite jacket = null;
+            try
+            {
+                jacket = Builder.LoadLiveIcon(music.MusicId);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[UmaViewerUI] Could not load jacket for music {music.MusicId}: {ex.Message}");
+            }
+
+            JukeboxMusicSelect item = CreateJukeboxGridItem(music, jacket);
+            if (JukeboxSelectedMusic == null)
+                SelectJukeboxMusic(item, false);
+
+            // AssetBundle loading is synchronous. Yield in small batches so opening
+            // a large regional jukebox does not freeze the UI for one long frame.
+            if ((i + 1) % 8 == 0)
+                yield return null;
+        }
+
+        JukeboxSoundList.verticalNormalizedPosition = 1f;
+        JukeboxListLoaded = true;
+        JukeboxListLoading = false;
+
+        if (musicEntries.Count == 0)
+        {
+            JukeboxSelectedInfo.text = "No playable music found";
+        }
+    }
+
+    private JukeboxMusicSelect CreateJukeboxGridItem(
+        MasterJukeboxMusicData.JukeboxMusicData music,
+        Sprite jacket)
+    {
+        UmaUIContainer view = Instantiate(JukeboxMusicItemPrefab, JukeboxSoundList.content);
+        JukeboxMusicSelect item = view.GetComponent<JukeboxMusicSelect>();
+        if (item == null)
+            item = view.gameObject.AddComponent<JukeboxMusicSelect>();
+
+        string title = JukeboxUtil.ResolveSongTitle(music, UmaDatabaseController.Instance.LiveData);
+        item.Initialize(this, view, music, jacket, title);
+        return item;
+    }
+
+    public void SelectJukeboxMusic(JukeboxMusicSelect item, bool playImmediately = true)
+    {
+        if (item == null || item.Music == null)
+            return;
+
+        if (JukeboxSelectedItem != null)
+            JukeboxSelectedItem.SetSelected(false);
+
+        JukeboxSelectedItem = item;
+        JukeboxSelectedItem.SetSelected(true);
+        JukeboxSelectedMusic = item.Music;
+        JukeboxSelectedJacket.sprite = item.Jacket;
+        JukeboxSelectedJacket.enabled = item.Jacket != null;
+        if (JukeboxSelectedPlaceholder != null)
+            JukeboxSelectedPlaceholder.SetActive(item.Jacket == null);
+
+        if (JukeboxUseGameSize && !item.Music.HasGameSizeAudio)
+            JukeboxUseGameSize = false;
+        else if (!JukeboxUseGameSize && !item.Music.HasShortAudio && item.Music.HasGameSizeAudio)
+            JukeboxUseGameSize = true;
+
+        RefreshJukeboxVersionUI();
+        if (playImmediately)
+            PlaySelectedJukeboxMusic();
+    }
+
+    private void SelectJukeboxVersion(bool useGameSize)
+    {
+        if (JukeboxSelectedMusic != null)
+        {
+            if (useGameSize && !JukeboxSelectedMusic.HasGameSizeAudio)
+                return;
+            if (!useGameSize && !JukeboxSelectedMusic.HasShortAudio)
+                return;
+        }
+
+        JukeboxUseGameSize = useGameSize;
+        RefreshJukeboxVersionUI();
+        PlaySelectedJukeboxMusic();
+    }
+
+    private void OnJukeboxShortVersionChanged(bool isOn)
+    {
+        if (!isOn)
+        {
+            if (!JukeboxGameSizeVersionToggle.isOn)
+                JukeboxShortVersionToggle.SetIsOnWithoutNotify(true);
+            return;
+        }
+
+        JukeboxGameSizeVersionToggle.SetIsOnWithoutNotify(false);
+        SelectJukeboxVersion(false);
+    }
+
+    private void OnJukeboxGameSizeVersionChanged(bool isOn)
+    {
+        if (!isOn)
+        {
+            if (!JukeboxShortVersionToggle.isOn)
+                JukeboxGameSizeVersionToggle.SetIsOnWithoutNotify(true);
+            return;
+        }
+
+        JukeboxShortVersionToggle.SetIsOnWithoutNotify(false);
+        SelectJukeboxVersion(true);
+    }
+
+    private void RefreshJukeboxVersionUI()
+    {
+        bool hasShort = JukeboxSelectedMusic == null || JukeboxSelectedMusic.HasShortAudio;
+        bool hasGameSize = JukeboxSelectedMusic == null || JukeboxSelectedMusic.HasGameSizeAudio;
+
+        if (JukeboxShortVersionToggle != null)
+        {
+            JukeboxShortVersionToggle.interactable = hasShort;
+            JukeboxShortVersionToggle.SetIsOnWithoutNotify(!JukeboxUseGameSize);
+        }
+        if (JukeboxGameSizeVersionToggle != null)
+        {
+            JukeboxGameSizeVersionToggle.interactable = hasGameSize;
+            JukeboxGameSizeVersionToggle.SetIsOnWithoutNotify(JukeboxUseGameSize);
+        }
+
+        if (JukeboxSelectedMusic != null && JukeboxSelectedInfo != null)
+        {
+            string title = JukeboxUtil.ResolveSongTitle(
+                JukeboxSelectedMusic,
+                UmaDatabaseController.Instance.LiveData);
+            string version = JukeboxUseGameSize ? "GAME SIZE Ver." : "SHORT Ver.";
+            JukeboxSelectedInfo.text =
+                $"{title}\nMUSIC ID  {JukeboxSelectedMusic.MusicId}\n{version}";
+        }
+    }
+
+    private void PlaySelectedJukeboxMusic()
+    {
+        if (JukeboxSelectedMusic != null)
+            HomeJukeboxController.Instance.SetupMusicAndPlay(
+                JukeboxSelectedMusic.MusicId,
+                JukeboxUseGameSize);
+    }
+
+    public void LoadJukeboxSoundPanels()
+    {
+        if (JukeboxSoundList == null || JukeboxListLoaded || JukeboxListLoading)
+            return;
+
+        try
+        {
+            MasterJukeboxMusicData master = UmaDatabaseController.Instance.JukeboxMusicData;
+            if (master == null)
+            {
+                ShowMessage("Jukebox master data is not available.", UIMessageType.Warning);
+                return;
+            }
+
+            var musicEntries = new List<MasterJukeboxMusicData.JukeboxMusicData>();
+            foreach (MasterJukeboxMusicData.JukeboxMusicData music in master.GetAll())
+            {
+                if (!music.TryGetPreferredAudio(out _, out _))
+                    continue;
+                musicEntries.Add(music);
+            }
+
+            JukeboxListLoading = true;
+            StartCoroutine(PopulateJukeboxGrid(musicEntries));
+        }
+        catch (Exception ex)
+        {
+            JukeboxListLoading = false;
+            Debug.LogError($"[UmaViewerUI] Could not load Jukebox UI: {ex}");
+            ShowMessage($"Could not load Jukebox: {ex.Message}", UIMessageType.Error);
+        }
+    }
+
     public void LoadPropPanel()
     {
         var pageentrys = new List<PageManager.Entry>();
-        foreach (var prop in Main.AbList.Where(a => a.Key.Contains("pfb_chr_prop") && !a.Key.Contains("clothes")))
+        foreach (var prop in Main.AbList
+            .Where(a => IsPreviewableProp(a.Key))
+            .OrderBy(a => a.Key, StringComparer.OrdinalIgnoreCase))
         {
             var pageentry = new PageManager.Entry();
             pageentry.Name = Path.GetFileName(prop.Key);
@@ -500,6 +853,26 @@ public class UmaViewerUI : MonoBehaviour
             pageentrys.Add(pageentry);
         }
         PropPageCtrl.Initialize(pageentrys, PropList);
+    }
+
+    private static bool IsPreviewableProp(string path)
+    {
+        if (string.IsNullOrEmpty(path) || path.IndexOf("clothes", StringComparison.OrdinalIgnoreCase) >= 0)
+            return false;
+
+        string fileName = Path.GetFileName(path);
+        if (!fileName.StartsWith("pfb_", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // Legacy assets use pfb_chr_prop; newer hand-held assets may be filed under
+        // prop/item/accessory directories with different prefab names.
+        return path.IndexOf("/prop/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               path.IndexOf("/props/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               path.IndexOf("/item/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               path.IndexOf("/accessory/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               fileName.IndexOf("prop", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               fileName.IndexOf("item", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               fileName.IndexOf("accessory", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
     public void LoadMapPanel()
@@ -520,24 +893,98 @@ public class UmaViewerUI : MonoBehaviour
         ScenePageCtrl.Initialize(pageentrys, SceneList);
     }
 
+    /// <summary>
+    /// 初始化 Live 封面图标的交互：点击可播放试听音频，并在按压时有视觉缩放反馈
+    /// </summary>
+    private void InitLivePreviewUI()
+    {
+        if (LiveSelectImage != null)
+        {
+            var btn = LiveSelectImage.GetComponent<Button>();
+            if (btn == null)
+            {
+                btn = LiveSelectImage.gameObject.AddComponent<Button>();
+            }
+            btn.onClick.RemoveAllListeners();
+            btn.onClick.AddListener(PlayCurrentLivePreview);
+            LiveSelectImage.raycastTarget = true;
+            UIPressScaleFeedback.AddTo(LiveSelectImage.gameObject);
+        }
+    }
+
+    /// <summary>
+    /// 播放当前选中 Live 的预览试听音频，播放一次后自动停止；再次点击从头重新播放
+    /// </summary>
+    public void PlayCurrentLivePreview()
+    {
+        if (currentLive != null)
+        {
+            Builder.loadLivePreviewSound(currentLive.MusicId);
+        }
+    }
+
+    /// <summary>
+    /// 停止当前正在播放的音频（供取消按钮等 UI 关闭面板事件调用）
+    /// </summary>
+    public void StopAudio()
+    {
+        AudioSettings.StopAudio();
+    }
+
     public void PlayLive()
     {
         if (currentLive == null) return;
-        PoseManager.SetPoseMode(false);
-        var selectlist = LiveSelectList.content.GetComponentsInChildren<LiveCharacterSelect>();
-        if (selectlist != null)
+
+        // 播放 Live 前退出 Live 选人模式并清理选中槽位，避免状态残留
+        LiveVocalSelectManager.Instance.ExitLiveSelectMode();
+        CurrentSeletChara = null;
+
+        // 第 0 毫秒立即隐藏选人面板并唤起加载进度条，杜绝界面假死与空白定格
+        if (LiveSelectPannel != null)
         {
-            LiveTime = true;
-            ModelSettings.SetEyeTrackingEnable(false);
-            Builder.LoadLive(currentLive, new List<LiveCharacterSelect>(selectlist));
             LiveSelectPannel.SetActive(false);
+        }
+        if (UmaSceneController.instance != null)
+        {
+            UmaSceneController.instance.LoadingProgressChange(0, 100, "Preparing Live Assets...");
+        }
+
+        if (PoseManager != null)
+        {
+            PoseManager.SetPoseMode(false);
+        }
+
+        if (LiveSelectList != null && LiveSelectList.content != null)
+        {
+            var selectlist = LiveSelectList.content.GetComponentsInChildren<LiveCharacterSelect>();
+            if (selectlist != null)
+            {
+                if (AudioSettings != null)
+                {
+                    AudioSettings.StopAudio(); // 进入正式 Live 前停止正在播放的试听音频
+                }
+                LiveTime = true;
+                if (ModelSettings != null)
+                {
+                    ModelSettings.SetEyeTrackingEnable(false);
+                }
+                if (Builder != null)
+                {
+                    Builder.LoadLive(currentLive, new List<LiveCharacterSelect>(selectlist));
+                }
+            }
         }
     }
 
     void ShowLiveSelectPanel(LiveEntry entry)
     {
+        // 弹出新的 Live 面板时先退出先前的选人模式并重置选中槽位
+        LiveVocalSelectManager.Instance.ExitLiveSelectMode();
+        CurrentSeletChara = null;
+
         LiveSelectPannel.SetActive(true);
-        Builder.loadLivePreviewSound(entry.MusicId);
+        // 打开弹窗时不自动播放试听，若先前有正在播放的音频则先停止
+        AudioSettings.StopAudio();
         for (int i = LiveSelectList.content.childCount - 1; i >= 0; i--)
         {
             Destroy(LiveSelectList.content.GetChild(i).gameObject);
@@ -606,6 +1053,7 @@ public class UmaViewerUI : MonoBehaviour
             foreach (var entry in Main.AbChara.Where(a => a.Name.StartsWith(bodyPath) && !a.Name.Contains("clothes") && a.Name.Contains(nameVar)))
             {
                 var container = Instantiate(UmaContainerCostumePrefab, costumeList.content).GetComponent<UmaUIContainer>();
+                UIPressScaleFeedback.AddTo(container.gameObject);
                 string[] split = entry.Name.Split('_');
                 string costumeId = split[split.Length - 1];
                 var dressdata = Main.Costumes.FirstOrDefault(a => (a.CharaId == achara.Id && a.BodyTypeSub == int.Parse(costumeId)));
@@ -625,7 +1073,11 @@ public class UmaViewerUI : MonoBehaviour
                         var list = new List<UmaDatabaseEntry>();
                         list.AddRange(Main.AbChara.Where(a => a.Name.StartsWith(UmaDatabaseController.BodyPath) && a.Name.Contains(chara.Id.ToString())));
                         list.AddRange(Main.AbChara.Where(a => a.Name.StartsWith(UmaDatabaseController.HeadPath) && a.Name.Contains(chara.Id.ToString())));
-                        list.AddRange(Main.AbChara.Where(a => a.Name.StartsWith("3d/chara/tail")));
+                        var tail_path = getCharaTailPath(chara);
+                        if (!string.IsNullOrEmpty(tail_path))
+                        {
+                            list.AddRange(Main.AbChara.Where(a => a.Name.StartsWith(tail_path)));
+                        }
                         list.Add(Main.AbList["3d/animator/drivenkeylocator"]);
                         list.Add(Main.AbList[$"3d/motion/event/body/chara/chr{achara.Id}_00/anm_eve_chr{achara.Id}_00_idle01_loop"]);
 
@@ -660,6 +1112,7 @@ public class UmaViewerUI : MonoBehaviour
                 costumes.Add(id);
                 string costumeId = id;
                 var container = Instantiate(UmaContainerCostumePrefab, costumeList.content).GetComponent<UmaUIContainer>();
+                UIPressScaleFeedback.AddTo(container.gameObject);
                 var data = costumeId.Split('_');
                 var bodytype = int.Parse(data[0]);
                 var bodysub = int.Parse(data[1]);
@@ -681,7 +1134,11 @@ public class UmaViewerUI : MonoBehaviour
                         var list = new List<UmaDatabaseEntry>();
                         list.AddRange(Main.AbChara.Where(a => a.Name.StartsWith(UmaDatabaseController.BodyPath) && a.Name.Contains(chara.Id.ToString())));
                         list.AddRange(Main.AbChara.Where(a => a.Name.StartsWith(UmaDatabaseController.HeadPath) && a.Name.Contains(chara.Id.ToString())));
-                        list.AddRange(Main.AbChara.Where(a => a.Name.StartsWith("3d/chara/tail")));
+                        var tail_path = getCharaTailPath(chara);
+                        if (!string.IsNullOrEmpty(tail_path))
+                        {
+                            list.AddRange(Main.AbChara.Where(a => a.Name.StartsWith(tail_path)));
+                        }
                         list.Add(Main.AbList["3d/animator/drivenkeylocator"]);
                         var motion_path = $"3d/motion/event/body/chara/chr{chara.Id}_00/anm_eve_chr{chara.Id}_00_idle01_loop";
                         if (!chara.IsMob && !ModelSettings.IsHeadFix && Main.AbList.TryGetValue(motion_path, out var motion_entry))
@@ -709,6 +1166,7 @@ public class UmaViewerUI : MonoBehaviour
             foreach (var entry in Main.AbChara.Where(a => a.Name.StartsWith($"{UmaDatabaseController.HeadPath}chr{chara.Id}_") && !a.Name.Contains("clothes") && a.Name.Contains(nameVar)))
             {
                 var container = Instantiate(UmaContainerCostumePrefab, HeadCostumeList.content).GetComponent<UmaUIContainer>();
+                UIPressScaleFeedback.AddTo(container.gameObject);
                 string[] split = entry.Name.Split('_');
                 string head_costumeId = split[split.Length - 1];
                 var dressdata = Main.Costumes.FirstOrDefault(a => (a.CharaId == chara.Id && a.BodyTypeSub == int.Parse(head_costumeId)));
@@ -891,6 +1349,28 @@ public class UmaViewerUI : MonoBehaviour
         return (entry == null) ? id.ToString() : entry.GetName();
     }
 
+    public string getCharaTailPath(CharaEntry chara)
+    {
+        int tailId = 0;
+        if (chara.IsMob)
+        {
+            tailId = 1;
+        }
+        else
+        {
+            var charaData = UmaDatabaseController.ReadCharaData(chara);
+            tailId = Convert.ToInt32(charaData["tail_model_id"]);
+        }
+        if (tailId <= 0)
+        {
+            return string.Empty;
+        }
+        var tailName = $"tail{tailId.ToString().PadLeft(4, '0')}_00";
+        var tailPath = $"3d/chara/tail/{tailName}/";
+        var tailPfb = tailPath + $"pfb_{tailName}";
+        return tailPfb;
+    }
+
     public static string GetCostumeName(string costumeId, string defaultname)
     {
         switch (costumeId)
@@ -942,6 +1422,32 @@ public class UmaViewerUI : MonoBehaviour
     /// <summary> Toggles one object ON and all others from UI.TogglablePanels list OFF </summary>
     public void ToggleUIPanel(GameObject go)
     {
+        // 模式与状态隔离处理：
+        // 1. 若打开的是角色面板但并非 Live 槽位点击触发（CurrentSeletChara == null），确保退出 Live 选人模式
+        // 2. 若关闭角色面板，或者切换至其他任何面板，彻底退出 Live 选人模式并清空槽位选择
+        if (go == SelectCharacterPannel)
+        {
+            if (go.activeSelf)
+            {
+                // 关闭角色面板
+                LiveVocalSelectManager.Instance.ExitLiveSelectMode();
+                CurrentSeletChara = null;
+            }
+            else if (CurrentSeletChara == null)
+            {
+                // 普通模式打开角色面板（非 Live 选人）
+                LiveVocalSelectManager.Instance.ExitLiveSelectMode();
+            }
+        }
+        else
+        {
+            // 切换至其他功能面板
+            if (LiveVocalSelectManager.Instance.IsLiveSelectMode)
+            {
+                LiveVocalSelectManager.Instance.ExitLiveSelectMode();
+                CurrentSeletChara = null;
+            }
+        }
 
         if (go.activeSelf || !TogglablePanels.Contains(go))
         {
@@ -989,13 +1495,17 @@ public class UmaViewerUI : MonoBehaviour
                 if (camera.enabled)
                 {
                     var cameraRecorder = camera.GetComponent<UnityCameraVMDRecorder>();
-                    cameraRecorder.StopRecording();
-                    cameraRecorder.SaveVMD();
+                    if (cameraRecorder != null)
+                    {
+                        cameraRecorder.StopRecording();
+                        cameraRecorder.SaveVMD();
+                    }
                 }
                 recorder.StopRecording();
                 buttonText.text = "Saving";
                 recorder.SaveVMD(container.name, Config.Instance.VmdKeyReductionLevel);
                 buttonText.text = "Record VMD";
+                ShowMessage($"VMD is saved in {Path.GetFullPath(Application.dataPath + UnityHumanoidVMDRecorder.FileSavePath)}", UIMessageType.Success);
             }
         }
         else
@@ -1080,6 +1590,12 @@ public class UmaViewerUI : MonoBehaviour
 
     public void SetLiveRequireStage(bool val) { isRequireStage = val; }
 
+
+    //修改(Live演出的显隐控制和位置变换相关)
+    public void SetLiveControlMode(bool val) { isControlMode = val; }
+
+
+
     public void ShowMessage(string msg, UIMessageType type)
     {
         if (!MessageText) return;
@@ -1092,6 +1608,7 @@ public class UmaViewerUI : MonoBehaviour
             _ => $"{msg}\n",
         };
         MessageScrollRect.gameObject.SetActive(type != UIMessageType.Close);
+        LayoutRebuilder.ForceRebuildLayoutImmediate(MessageScrollRect.content);
         MessageScrollRect.verticalNormalizedPosition = 0;
     }
 
@@ -1099,4 +1616,181 @@ public class UmaViewerUI : MonoBehaviour
     {
         go.SetActive(!go.activeSelf);
     }
+
+
+
+
+    //修改(载入通用服装ColorSet相关)(颜色组UI)
+    public static string CurrentSelectedColorSetId;
+
+    public void LoadColorSetButtons()
+    {
+        ClearColorSetButtons();
+
+        var uma = Builder.CurrentUMAContainer;
+        if (uma == null || string.IsNullOrEmpty(uma.VarCostumeIdShort)) return;
+
+        var parts = uma.VarCostumeIdShort.Split('_');
+        if (parts.Length < 2) return;
+
+        if (!int.TryParse(parts[0], out int bodyType)) return;
+        if (!int.TryParse(parts[1], out int bodyTypeSub)) return;
+
+        if (bodyType == 7 || bodyType == 8)
+        {
+            var colorSetIds = UmaDatabaseController.Instance.CharaDressColor
+                .Select(row => row["id"].ToString());
+
+            foreach (var id in colorSetIds)
+            {
+                var buttonObj = Instantiate(UmaContainerPrefab, DressColorSetList.content);
+                var container = buttonObj.GetComponent<UmaUIContainer>();
+
+                container.Name = id;
+                var buttonText = buttonObj.GetComponentInChildren<Text>();
+                if (buttonText != null) buttonText.text = id;
+
+                container.Button.onClick.AddListener(() =>
+                {
+                    HighlightChildImage(DressColorSetList.content, container);
+                    CurrentSelectedColorSetId = id;
+                    Builder.CurrentUMAContainer?.RefreshDressColor();
+                });
+
+                if (container.ToggleImage != null)
+                    container.ToggleImage.enabled = (id == CurrentSelectedColorSetId);
+            }
+            return;
+        }
+
+        var dressRow = UmaDatabaseController.Instance.DressData.FirstOrDefault(row =>
+            int.Parse(row["body_type"].ToString()) == bodyType &&
+            int.Parse(row["body_type_sub"].ToString()) == bodyTypeSub);
+
+        if (dressRow == null || dressRow["body_setting"].ToString() != "4") return;
+
+        string dressId = dressRow["id"].ToString();
+
+        var colorSetRows = UmaDatabaseController.Instance.CharaDressColor
+            .Where(row => row["dress_id"].ToString() == dressId);
+
+        foreach (var row in colorSetRows)
+        {
+            string id = row["id"].ToString();
+
+            var buttonObj = Instantiate(UmaContainerPrefab, DressColorSetList.content);
+            var container = buttonObj.GetComponent<UmaUIContainer>();
+
+            container.Name = id;
+            var buttonText = buttonObj.GetComponentInChildren<Text>();
+            if (buttonText != null) buttonText.text = id;
+
+            container.Button.onClick.AddListener(() =>
+            {
+                HighlightChildImage(DressColorSetList.content, container);
+                CurrentSelectedColorSetId = id;
+                Builder.CurrentUMAContainer?.RefreshDressColor();
+            });
+
+            if (container.ToggleImage != null)
+                container.ToggleImage.enabled = (id == CurrentSelectedColorSetId);
+        }
+    }
+
+
+
+    //修改(载入通用服装ColorSet相关)(清理所有颜色组按钮)
+    public void ClearColorSetButtons()
+    {
+        foreach (Transform child in DressColorSetList.content)
+        {
+            Destroy(child.gameObject);
+        }
+    }
+
+
+    
+    //修改(载入通用服装ColorSet相关)(解析颜色字符串)
+    private static bool TryParseHexColor(
+        string hex,
+        out Tuple<byte, byte, byte> rgb255,
+        out Tuple<float, float, float> rgbNormalized)
+    {
+        rgb255 = null;
+        rgbNormalized = null;
+
+        if (string.IsNullOrWhiteSpace(hex) || !hex.StartsWith("#") || hex.Length != 7)
+            return false;
+
+        byte r, g, b;
+        bool okR = byte.TryParse(hex.Substring(1, 2), System.Globalization.NumberStyles.HexNumber, null, out r);
+        bool okG = byte.TryParse(hex.Substring(3, 2), System.Globalization.NumberStyles.HexNumber, null, out g);
+        bool okB = byte.TryParse(hex.Substring(5, 2), System.Globalization.NumberStyles.HexNumber, null, out b);
+
+        if (!okR || !okG || !okB)
+            return false;
+
+        rgb255 = Tuple.Create(r, g, b);
+        rgbNormalized = Tuple.Create(r / 255f, g / 255f, b / 255f);
+        return true;
+    }
+
+
+
+    //修改(载入通用服装ColorSet相关)(保存当前选中的颜色配置到TXT文件)
+    public static void SaveCurrentColorSetRow()
+    {
+        if (string.IsNullOrEmpty(CurrentSelectedColorSetId))
+        {
+            UmaViewerUI.Instance.ShowMessage("No color set ID selected!", UIMessageType.Error);
+            return;
+        }
+
+        var charaColor = UmaDatabaseController.Instance.CharaDressColor
+            .FirstOrDefault(row => row["id"].ToString() == CurrentSelectedColorSetId);
+
+        if (charaColor == null)
+        {
+            UmaViewerUI.Instance.ShowMessage($"Color set ID {CurrentSelectedColorSetId} not found!", UIMessageType.Error);
+            return;
+        }
+
+    #if UNITY_ANDROID && !UNITY_EDITOR
+        string fileDirectory = Application.persistentDataPath + "/../ColorCode/";
+    #else
+        string fileDirectory = Application.dataPath + "/../ColorCode/";
+    #endif
+        Directory.CreateDirectory(fileDirectory);
+
+        string idValue = charaColor["id"]?.ToString() ?? "unknown";
+        string fileName = $"{idValue}.txt";
+        string fullPath = Path.GetFullPath(Path.Combine(fileDirectory, fileName));
+
+        List<string> lines = new List<string>();
+        foreach (var column in charaColor.Table.Columns)
+        {
+            string columnName = column.ToString();
+            string value = charaColor[columnName]?.ToString() ?? "";
+
+            if (TryParseHexColor(value, out var rgb255, out var rgbNormalized))
+            {
+                string prefix = (columnName + ":").PadRight(17);
+                lines.Add(
+                    $"{prefix}\t{value}\t" +
+                    $"({rgb255.Item1,3}, {rgb255.Item2,3}, {rgb255.Item3,3})\t" +
+                    $"({rgbNormalized.Item1:0.####}, {rgbNormalized.Item2:0.####}, {rgbNormalized.Item3:0.####})"
+                );
+            }
+            else
+            {
+                lines.Add($"{columnName}: {value}");
+            }
+        }
+
+        string content = string.Join("\n", lines);
+        File.WriteAllText(fullPath, content, Encoding.UTF8);
+
+        UmaViewerUI.Instance.ShowMessage($"ColorSet data saved: {fullPath}", UIMessageType.Success);
+    }
+
 }

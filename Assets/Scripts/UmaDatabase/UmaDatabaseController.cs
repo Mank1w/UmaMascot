@@ -45,6 +45,14 @@ public class UmaDatabaseController
     public List<DataRow> LiveData;
     public List<DataRow> DressData;
 
+    //从master里面取点歌机歌曲目录
+    public Gallop.MasterJukeboxMusicData JukeboxMusicData;
+
+
+    //修改(载入通用服装ColorSet相关)
+    public List<DataRow> CharaDressColor;
+
+
     /// <summary> Meta Database Connection </summary>
     public SqliteConnection metaDb;
     /// <summary> Master Database Connection </summary>
@@ -54,23 +62,58 @@ public class UmaDatabaseController
     {
         try
         {
-            if(Config.Instance.WorkMode == WorkMode.Standalone)
+            var dbKey = Config.Instance.DBKey;
+            if (Config.Instance.Region == Region.Global)
             {
-                if(!File.Exists($@"{Config.Instance.MainPath}/meta_umaviewer")) throw new Exception($"数据库未找到; \n 独立模式:{WorkMode.Standalone}\n数据库:{Config.Instance.MainPath}");
+                dbKey = Config.Instance.GlobalDBKey;
+            }
+
+#if UNITY_ANDROID || UNITY_IOS || UNITY_IPHONE
+            EnsureMobileDatabaseFiles();
+
+            var mobileMetaPath = Path.Combine(Config.Instance.MainPath, "meta");
+            var mobileMasterPath = Path.Combine(Config.Instance.MainPath, "master", "master.mdb");
+
+            if (!File.Exists(mobileMetaPath)) throw new FileNotFoundException("Mobile meta database not found", mobileMetaPath);
+            if (!File.Exists(mobileMasterPath)) throw new FileNotFoundException("Mobile master database not found", mobileMasterPath);
+
+            var encryptedDbKey = GenFinalKey((byte[])dbKey.Clone());
+            MetaEntries = ReadMetaFromEncryptedDb(mobileMetaPath, encryptedDbKey, 3);
+            masterDb = new SqliteConnection($@"Data Source={mobileMasterPath};");
+#else
+            if (Config.Instance.WorkMode == WorkMode.Standalone)
+            {
+                if (!File.Exists($@"{Config.Instance.MainPath}/meta_umaviewer")) throw new Exception();
                 metaDb = new SqliteConnection($@"Data Source={Config.Instance.MainPath}/meta_umaviewer;");
                 masterDb = new SqliteConnection($@"Data Source={Config.Instance.MainPath}/master/master_umaviewer.mdb;");
             }
             else
             {
-                if (!File.Exists($@"{Config.Instance.MainPath}/meta")) throw new Exception($"数据库未找到; \n 独立模式:{WorkMode.Standalone}\n数据库:{Config.Instance.MainPath}");
+                if (!File.Exists($@"{Config.Instance.MainPath}/meta")) throw new Exception();
                 metaDb = new SqliteConnection($@"Data Source={Config.Instance.MainPath}/meta;");
                 masterDb = new SqliteConnection($@"Data Source={Config.Instance.MainPath}/master/master.mdb;");
             }
-            
-            Debug.Log($"数据库：{Config.Instance.MainPath}");
 
-            metaDb.Open();
-            MetaEntries = ReadMeta(metaDb);
+            try
+            {
+                metaDb.Open();
+                MetaEntries = ReadMeta(metaDb);
+            }
+            catch (Exception)
+            {
+                try
+                {
+                    var dbPath = $@"{Config.Instance.MainPath}/meta";
+                    var key = GenFinalKey((byte[])dbKey.Clone());
+                    MetaEntries = ReadMetaFromEncryptedDb(dbPath, key, 3);
+                }
+                catch (Exception)
+                {
+                    throw;
+                }
+            }
+#endif
+
 
             masterDb.Open();
             CharaData = ReadCharaMaster(masterDb);
@@ -78,29 +121,160 @@ public class UmaDatabaseController
             FaceTypeData = ReadFaceTypeData(masterDb);
             LiveData = ReadAllLiveData(masterDb);
             DressData = ReadAllDressData(masterDb);
-                    
-        }
-        catch
-        {
-            CloseAllConnection();
-            var msg = $"Database not found at: {Config.Instance.MainPath}\n没有在这个目录中找到meta数据库: {Config.Instance.MainPath}";
-            if(Config.Instance.WorkMode == WorkMode.Standalone)
+            JukeboxMusicData = new Gallop.MasterJukeboxMusicData(masterDb);
+
+
+            //修改(载入通用服装ColorSet相关)
+            CharaDressColor = ReadAllCharaDressColor(masterDb);
+
+
+#if UNITY_STANDALONE_WIN
+            if (!Config.Instance.RegionDetectionPassed)
             {
-                msg += "\nPlease update the database in the settings panel\n请在 设置面板 中更新数据库。";
+                SetDefaultGameRegion(masterDb);
+            }
+#endif
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError("Database initialization failed: " + ex);
+            CloseAllConnection();
+#if UNITY_ANDROID || UNITY_IOS || UNITY_IPHONE
+            var msg = $"Mobile database initialization failed at: {Config.Instance.MainPath}\n{ex.GetType().Name}: {ex.Message}";
+            WriteMobileDatabaseErrorLog(ex);
+#else
+            var msg = $"Database not found at: {Config.Instance.MainPath}";
+            if (Config.Instance.WorkMode == WorkMode.Standalone)
+            {
+                if (Config.Instance.Region == Region.Global)
+                {
+                    msg = "Only `Default` mode is supported for now. Please change Work Mode to Default in `Other` settings.";
+                }
+                else
+                {
+                    msg = "\nOnly `Default` mode is supported for now. Please change Work Mode to Default in `Other` settings.";
+                }
             }
             else
             {
-                msg += $"\nPlease install the dmm game client\n请安装 DMM 游戏客户端 或是 检查 {Config.Instance.MainPath} 路径下是否存在meta文件";
+                msg += "\nPlease make sure the game client is installed and follow the instructions on GitHub.";
             }
+#endif
             UmaViewerUI.Instance.ShowMessage(msg, UIMessageType.Error);
         }
     }
 
-    static Dictionary<string,UmaDatabaseEntry> ReadMeta(SqliteConnection conn)
+    private static void WriteMobileDatabaseErrorLog(Exception ex)
+    {
+#if UNITY_ANDROID || UNITY_IOS || UNITY_IPHONE
+        try
+        {
+            var logPath = Path.Combine(Config.Instance.MainPath, "MobileDatabaseInitError.txt");
+            File.WriteAllText(logPath, ex.ToString());
+        }
+        catch
+        {
+        }
+#endif
+    }
+
+    private static void EnsureMobileDatabaseFiles()
+    {
+        Directory.CreateDirectory(Config.Instance.MainPath);
+        CopyBuiltinDatabaseToFile("Database/meta", Path.Combine(Config.Instance.MainPath, "meta"));
+        CopyBuiltinDatabaseToFile("Database/master.mdb", Path.Combine(Config.Instance.MainPath, "master", "master.mdb"));
+    }
+
+    private static void CopyBuiltinDatabaseToFile(string resourcePath, string targetPath)
+    {
+        var asset = UnityEngine.Resources.Load<UnityEngine.TextAsset>(resourcePath);
+        if (asset == null)
+        {
+            throw new FileNotFoundException($"Built-in database resource not found: Resources/{resourcePath}.bytes");
+        }
+
+        try
+        {
+            var bytes = asset.bytes;
+            var target = new FileInfo(targetPath);
+            if (target.Exists && target.Length == bytes.LongLength)
+            {
+                MarkNoBackup(targetPath);
+                return;
+            }
+
+            var directory = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+                MarkNoBackup(directory);
+            }
+
+            var tempPath = targetPath + ".tmp";
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+
+            File.WriteAllBytes(tempPath, bytes);
+            if (File.Exists(targetPath))
+            {
+                File.Delete(targetPath);
+            }
+            File.Move(tempPath, targetPath);
+            MarkNoBackup(targetPath);
+        }
+        finally
+        {
+            UnityEngine.Resources.UnloadAsset(asset);
+        }
+    }
+
+    private static void MarkNoBackup(string path)
+    {
+#if UNITY_IOS || UNITY_IPHONE
+        UnityEngine.iOS.Device.SetNoBackupFlag(path);
+#endif
+    }
+
+
+
+    //修改(载入通用服装ColorSet相关)
+    static List<DataRow> ReadAllCharaDressColor(SqliteConnection conn)
     {
         SqliteCommand sqlite_cmd = conn.CreateCommand();
-        sqlite_cmd.CommandText = "SELECT m,n,h,d FROM a WHERE d IS NOT NULL";
+        sqlite_cmd.CommandText = "SELECT name FROM sqlite_master WHERE type='table' AND name='chara_dress_color_set'";
         SqliteDataReader sqlite_datareader = sqlite_cmd.ExecuteReader();
+        bool HasTable = sqlite_datareader.HasRows;
+
+        if (!HasTable)
+        {
+            return new List<DataRow>();
+        }
+
+        return ReadMaster(conn, "SELECT * FROM chara_dress_color_set");
+    }
+
+
+
+    static Dictionary<string, UmaDatabaseEntry> ReadMeta(SqliteConnection conn)
+    {
+        bool HasEncryption = false;
+        SqliteCommand sqlite_cmd = conn.CreateCommand();
+        sqlite_cmd.CommandText = "SELECT name FROM pragma_table_info('a') WHERE name = 'e'";
+        SqliteDataReader sqlite_datareader = sqlite_cmd.ExecuteReader();
+        HasEncryption = sqlite_datareader.HasRows;
+
+        sqlite_cmd = conn.CreateCommand();
+        if (HasEncryption)
+        {
+            sqlite_cmd.CommandText = "SELECT m,n,h,d,e FROM a WHERE d IS NOT NULL";
+        }
+        else
+        {
+            sqlite_cmd.CommandText = "SELECT m,n,h,d FROM a WHERE d IS NOT NULL"; //filter out manifest entries, whitch have null prerequisites
+        }
+        sqlite_datareader = sqlite_cmd.ExecuteReader();
         Dictionary<string, UmaDatabaseEntry> meta = new Dictionary<string, UmaDatabaseEntry>();
         while (sqlite_datareader.Read())
         {
@@ -113,7 +287,13 @@ public class UmaDatabaseController
                     var name = sqlite_datareader.GetString(1);
                     var url = sqlite_datareader.GetString(2);
                     var prerequisites = sqlite_datareader.GetString(3);
-                    
+                    var key = 0L;
+
+                    if (HasEncryption)
+                    {
+                        key = sqlite_datareader.GetInt64(4);
+                    }
+
                     if (string.IsNullOrEmpty(name))
                     {
                         throw new Exception($"Invalid entry name {name} or URL {url}");
@@ -124,7 +304,8 @@ public class UmaDatabaseController
                         Type = type,
                         Name = name,
                         Url = url,
-                        Prerequisites = prerequisites
+                        Prerequisites = prerequisites,
+                        Key = key
                     };
                 }
                 else
@@ -132,17 +313,164 @@ public class UmaDatabaseController
                     Debug.LogWarning($"Unrecognized EntryType Enum Value :{typestr}");
                 }
             }
-            catch(Exception e) 
-            { 
-                Debug.LogError($"Error caught while reading Entry : \n {e}"); 
+            catch (Exception e)
+            {
+                Debug.LogError($"Error caught while reading Entry : \n {e}");
             }
-            
-            if (entry != null && !meta.ContainsKey(entry.Name)) {
+
+            if (entry != null && !meta.ContainsKey(entry.Name))
+            {
 
                 meta.Add(entry.Name, entry);
             }
         }
         return meta;
+    }
+
+    public static Dictionary<string, UmaDatabaseEntry> ReadMetaFromEncryptedDb(string dbPath, byte[] keyBytes, int cipherIndex = -1)
+    {
+        var meta = new Dictionary<string, UmaDatabaseEntry>(StringComparer.Ordinal);
+        IntPtr db = IntPtr.Zero;
+
+        try
+        {
+            db = Sqlite3MC.Open(dbPath);
+
+            if (cipherIndex >= 0)
+            {
+                try
+                {
+                    int cfgRc = Sqlite3MC.MC_Config(db, "cipher", cipherIndex);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogError($"MC_Config thrown: {e}");
+                }
+            }
+
+            int rcKey = Sqlite3MC.Key_SetBytes(db, keyBytes);
+            if (rcKey != Sqlite3MC.SQLITE_OK)
+            {
+                string em = Sqlite3MC.GetErrMsg(db);
+                throw new InvalidOperationException($"sqlite3_key returned rc={rcKey}, errmsg={em}");
+            }
+
+            if (!Sqlite3MC.ValidateReadable(db, out string validateErr))
+            {
+                Debug.LogError($"DB validation after key failed: {validateErr}");
+                throw new InvalidOperationException("DB validation after key failed: " + validateErr);
+            }
+
+            string sql = "SELECT m,n,h,c,d,e FROM a";
+            Sqlite3MC.ForEachRow(sql, db, (stmt) =>
+            {
+                try
+                {
+                    string m = Sqlite3MC.ColumnText(stmt, 0);
+                    string n = Sqlite3MC.ColumnText(stmt, 1);
+                    string h = Sqlite3MC.ColumnText(stmt, 2);
+                    string c = Sqlite3MC.ColumnText(stmt, 3);
+                    string d = Sqlite3MC.ColumnText(stmt, 4);
+                    long e = Sqlite3MC.ColumnInt64(stmt, 5);
+
+                    if (string.IsNullOrEmpty(m))
+                    {
+                        Debug.LogWarning("Skipping row: empty type string (m).");
+                        return;
+                    }
+
+                    if (!Enum.TryParse<UmaFileType>(m, /*ignoreCase*/ false, out UmaFileType type))
+                    {
+                        Debug.LogWarning($"Unrecognized EntryType Enum Value :{m}");
+                        return;
+                    }
+
+                    if (string.IsNullOrEmpty(n))
+                    {
+                        Debug.LogError($"Invalid entry name '{n}' or URL '{h}'. Skipping row.");
+                        return;
+                    }
+
+                    var entry = new UmaDatabaseEntry
+                    {
+                        Type = type,
+                        Name = n,
+                        Url = h,
+                        Checksum = c,
+                        Prerequisites = d,
+                        Key = e
+                    };
+
+                    if (!meta.ContainsKey(entry.Name))
+                    {
+                        meta.Add(entry.Name, entry);
+                    }
+                }
+                catch (Exception exRow)
+                {
+                    Debug.LogError("Error caught while reading row: " + exRow);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError("ReadMetaFromEncryptedDb failed: " + ex);
+            throw;
+        }
+        finally
+        {
+            if (db != IntPtr.Zero)
+            {
+                try { Sqlite3MC.Close(db); }
+                catch (Exception e) { Debug.LogError("Closing DB failed: " + e); }
+            }
+        }
+
+        return meta;
+    }
+
+    static void SetDefaultGameRegion(SqliteConnection conn)
+    {
+        var str = ReadMaster(conn, "SELECT text FROM text_data LIMIT 1");
+        //check if first character of the first text_data entry is in English
+        bool isAscii = str[0][0].ToString()[0] < 128;
+        Region detectedRegion = isAscii ? Region.Global : Region.Jp;
+
+        if (Config.Instance.Region != detectedRegion)
+        {
+            if (detectedRegion == Region.Global)
+                Popup.Create($"Different game region was detected. Current region is {Config.Instance.Region}.\nDo you want to change it? (It can be changed again in `Other` settings)", -1, 200,
+                    "Set to Global (Steam)", () =>
+                    {
+                        Config.Instance.RegionDetectionPassed = true;
+                        Config.Instance.Region = detectedRegion;
+                        Config.Instance.UpdateConfig(false);
+                        UmaViewerUI.Instance.OtherSettings.ApplySettings();
+                        UmaViewerUI.Instance.StartCoroutine(UmaViewerUI.Instance.ApplyGraphicsSettings());
+                    },
+                    "Keep Japan (DMM)", () =>
+                    {
+                        Config.Instance.RegionDetectionPassed = true;
+                        Config.Instance.UpdateConfig(false);
+                    });
+            else
+            {
+                Popup.Create($"Different game region was detected. Current region is {Config.Instance.Region}.\nDo you want to change it? (It can be changed again in `Other` settings)", -1, 200,
+                    "Set to Japan (DMM)", () =>
+                    {
+                        Config.Instance.RegionDetectionPassed = true;
+                        Config.Instance.Region = detectedRegion;
+                        Config.Instance.UpdateConfig(false);
+                        UmaViewerUI.Instance.OtherSettings.ApplySettings();
+                        UmaViewerUI.Instance.StartCoroutine(UmaViewerUI.Instance.ApplyGraphicsSettings());
+                    },
+                    "Keep Global (Steam)", () =>
+                    {
+                        Config.Instance.RegionDetectionPassed = true;
+                        Config.Instance.UpdateConfig(false);
+                    });
+            }
+        }
     }
 
     static List<DataRow> ReadCharaMaster(SqliteConnection conn)
@@ -227,15 +555,15 @@ public class UmaDatabaseController
 
     public static DataRow ReadMobDressColor(string mobid)
     {
-        var results= ReadMaster(instance.masterDb, $"SELECT * FROM mob_dress_color_set WHERE id LIKE {mobid}");
+        var results = ReadMaster(instance.masterDb, $"SELECT * FROM mob_dress_color_set WHERE id LIKE {mobid}");
 
         return results.Count > 0 ? results[0] : null;
     }
 
     public static DataRow ReadMobHairColor(string colorid)
     {
-        var results= ReadMaster(instance.masterDb, $"SELECT * FROM mob_hair_color_set WHERE id LIKE {colorid}");
-        foreach(var data in results)
+        var results = ReadMaster(instance.masterDb, $"SELECT * FROM mob_hair_color_set WHERE id LIKE {colorid}");
+        foreach (var data in results)
         {
             return data;
         }
@@ -244,6 +572,8 @@ public class UmaDatabaseController
 
     public void CloseAllConnection()
     {
+        JukeboxMusicData?.Unload();
+        JukeboxMusicData = null;
         masterDb?.Close();
         metaDb?.Close();
         masterDb?.Dispose();
@@ -253,4 +583,15 @@ public class UmaDatabaseController
         GC.WaitForPendingFinalizers();
     }
 
+    public byte[] GenFinalKey(byte[] key)
+    {
+        var baseKey = Config.Instance.DBBaseKey;
+        if (baseKey.Length < 13)
+            throw new Exception("Invalid Base Key length");
+        for (int i = 0; i < key.Length; i++)
+        {
+            key[i] = (byte)(key[i] ^ baseKey[i % 13]);
+        }
+        return key;
+    }
 }

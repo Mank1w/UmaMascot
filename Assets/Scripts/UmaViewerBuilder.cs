@@ -1,4 +1,4 @@
-﻿using CriWareFormats;
+using CriWareFormats;
 using Gallop;
 using Gallop.Live;
 using NAudio.Wave;
@@ -8,34 +8,41 @@ using System.Collections.Generic;
 using System.Data;
 using System.IO;
 using System.Linq;
+using System.Text;
 using UmaMusumeAudio;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using Debug = UnityEngine.Debug;
 using Random = UnityEngine.Random;
 
-public class UmaViewerBuilder : MonoBehaviour
+public partial class UmaViewerBuilder : MonoBehaviour
 {
-    public static UmaViewerBuilder Instance;
+    private static UmaViewerBuilder _instance;
+    /// <summary>
+    /// 全局构建器单例。支持在 Unity 域重载后静态数据丢失时自动从场景找回活跃实例自愈。
+    /// </summary>
+    public static UmaViewerBuilder Instance
+    {
+        get
+        {
+            if (_instance == null)
+            {
+                _instance = FindObjectOfType<UmaViewerBuilder>();
+            }
+            return _instance;
+        }
+        set => _instance = value;
+    }
     static UmaViewerMain Main => UmaViewerMain.Instance;
     static UmaViewerUI UI => UmaViewerUI.Instance;
     static UISettingsModel ModelSettings => UmaViewerUI.Instance.ModelSettings;
 
-    public List<AssetBundle> Loaded;
     public List<Shader> ShaderList = new List<Shader>();
     public Material TransMaterialCharas;
-    public Material TransMaterialProps;
     public UmaContainerCharacter CurrentUMAContainer;
     public UmaContainer CurrentOtherContainer;
 
     public UmaHeadData CurrentHead;
-
-    public List<AudioSource> CurrentAudioSources = new List<AudioSource>();
-    public List<UmaLyricsData> CurrentLyrics = new List<UmaLyricsData>();
-
-    // Used for keeping track for exports
-    public List<UmaDatabaseEntry> CurrentLiveSoundAWB = new List<UmaDatabaseEntry>();
-    public int CurrentLiveSoundAWBIndex = -1;
 
     public AnimatorOverrideController OverrideController;
     public AnimatorOverrideController FaceOverrideController;
@@ -43,13 +50,37 @@ public class UmaViewerBuilder : MonoBehaviour
     public Animator AnimationCameraAnimator;
     public Camera AnimationCamera;
 
-    public GameObject LiveControllerPrefab;
+// ---- Normal (non-mob, non-mini) costume visibility options ----
+public enum NormalCostumeHideMode
+{
+    None = 0,
+    // Hides the entire body renderer hierarchy (clothes are usually baked into the body prefab).
+    HideAllBodyRenderers = 1,
+    // Tries to hide only "clothes" renderers by matching renderer/material names (adjust keywords after checking logs).
+    HideByNameOrMaterial = 2
+}
 
-    public event Action<CharaEntry> OnNormalUmaModelLoadComplete;
+[Header("Normal Costume Visibility")]
+public NormalCostumeHideMode NormalHideMode = NormalCostumeHideMode.None;
+
+[Tooltip("Prints body renderers/materials once after loading a normal model (useful to tune keywords).")]
+public bool DumpNormalRenderersOnce = false;
+
+// Keywords used by HideByNameOrMaterial (edit these based on Dump logs).
+public string[] NormalClothKeywords = new[] { "cloth", "clothes", "dress", "wear", "costume", "skirt", "uniform", "outer" };
+public string[] NormalBodyKeywords  = new[] { "skin", "body", "bdy", "face", "head", "eye", "hair" };
 
     private void Awake()
     {
-        Instance = this;
+        _instance = this;
+    }
+
+    private void OnDestroy()
+    {
+        if (_instance == this)
+        {
+            _instance = null;
+        }
     }
 
     public IEnumerator LoadUma(CharaEntry chara, string costumeId, bool mini, string haedCostumeId = "")
@@ -77,40 +108,12 @@ public class UmaViewerBuilder : MonoBehaviour
         {
             umaContainer.CharaData = UmaDatabaseController.ReadCharaData(chara);
             LoadNormalUma(umaContainer, chara, costumeId, true, haedCostumeId);
-            OnNormalUmaModelLoadComplete?.Invoke(chara);
         }
 
         yield break;
     }
 
-    public void LoadLiveUma(List<LiveCharacterSelect> characters)
-    {
-        for (int i = 0; i < characters.Count; i++)
-        {
-            if (characters[i].CharaEntry.Name != "")
-            {
-                var umaContainer = new GameObject($"Chara_{characters[i].CharaEntry.Id}_{characters[i].CostumeId}").AddComponent<UmaContainerCharacter>();
-                umaContainer.IsLive = true;
-                umaContainer.CharaData = UmaDatabaseController.ReadCharaData(characters[i].CharaEntry);
-                var charObjs = Gallop.Live.Director.instance.charaObjs;
-                umaContainer.transform.parent = charObjs[i];
-                umaContainer.transform.localPosition = new Vector3();
-
-                if (characters[i].CharaEntry.IsMob)
-                {
-                    LoadMobUma(umaContainer, characters[i].CharaEntry, characters[i].CostumeId);
-                }
-                else
-                {
-                    LoadNormalUma(umaContainer, characters[i].CharaEntry, characters[i].CostumeId, false, characters[i].HeadCostumeId);
-                }
-
-                Gallop.Live.Director.instance.CharaContainerScript.Add(umaContainer);
-            }
-        }
-    }
-
-    private void LoadNormalUma(UmaContainerCharacter umaContainer, CharaEntry chara, string costumeId, bool loadMotion = false, string haedCostumeId = "")
+private void LoadNormalUma(UmaContainerCharacter umaContainer, CharaEntry chara, string costumeId, bool loadMotion = false, string haedCostumeId = "")
     {
         int id = chara.Id;
         umaContainer.CharaEntry = chara;
@@ -153,55 +156,14 @@ public class UmaViewerBuilder : MonoBehaviour
         if (asset == null)
         {
             Debug.LogError("No body, can't load!");
+            UmaViewerUI.Instance?.ShowMessage("No body, can't load!", UIMessageType.Error);
             return;
         }
         else if (genericCostume)
         {
-            string texPattern1 = "", texPattern2 = "", texPattern3 = "", texPattern4 = "", texPattern5 = "";
-            switch (costumeId.Split('_')[0])
-            {
-                case "0001":
-                    texPattern1 = $"tex_bdy{costumeIdShort}_00_{skin}_{bust}_0{socks}";
-                    texPattern2 = $"tex_bdy{costumeIdShort}_00_0_{bust}";
-                    texPattern3 = $"tex_bdy{costumeIdShort}_zekken";
-                    texPattern4 = $"tex_bdy{costumeIdShort}_00_waku";
-                    texPattern5 = $"tex_bdy{costumeIdShort}_num";
-                    break;
-                case "0003":
-                    texPattern1 = $"tex_bdy{costumeIdShort}_00_{skin}_{bust}";
-                    texPattern2 = $"tex_bdy{costumeIdShort}_00_0_{bust}";
-                    break;
-                case "0006": //last var is color?
-                    texPattern1 = $"tex_bdy{costumeId}_{skin}_{bust}_0{0}";
-                    texPattern2 = $"tex_bdy{costumeId}_0_{bust}_00_";
-                    break;
-                default:
-                    texPattern1 = $"tex_bdy{costumeId}_{skin}_{bust}";
-                    texPattern2 = $"tex_bdy{costumeId}_0_{bust}";
-                    break;
-            }
-            Debug.Log(texPattern1 + " " + texPattern2);
-            //Load Body Textures
-            foreach (var asset1 in UmaViewerMain.Instance.AbChara.Where(a => a.Name.StartsWith(UmaDatabaseController.BodyPath)
-                && (a.Name.Contains(texPattern1)
-                || a.Name.Contains(texPattern2)
-                || (string.IsNullOrEmpty(texPattern3) ? false : a.Name.Contains(texPattern3))
-                || (string.IsNullOrEmpty(texPattern4) ? false : a.Name.Contains(texPattern4))
-                || (string.IsNullOrEmpty(texPattern5) ? false : a.Name.Contains(texPattern5)))))
-            {
-                umaContainer.LoadTextures(asset1);
-            }
-            //Load Body
+            LoadGenericBodyTextures(umaContainer, costumeId, costumeIdShort, skin, bust, socks);
             umaContainer.LoadBody(asset);
-
-            //Load Physics
-            if (Main.AbList.TryGetValue(UmaDatabaseController.BodyPath + $"bdy{costumeIdShort}/clothes/pfb_bdy{costumeIdShort}_cloth00", out _))
-            {
-                var asset1 = Main.AbList[UmaDatabaseController.BodyPath + $"bdy{costumeIdShort}/clothes/pfb_bdy{costumeIdShort}_cloth00"];
-                umaContainer.LoadPhysics(asset1);
-                asset1 = Main.AbList[UmaDatabaseController.BodyPath + $"bdy{costumeIdShort}/clothes/pfb_bdy{costumeIdShort}_bust{bust}_cloth00"];
-                umaContainer.LoadPhysics(asset1);
-            }
+            LoadGenericBodyPhysics(umaContainer, costumeIdShort, bust);
         }
         else
         {
@@ -262,51 +224,80 @@ public class UmaViewerBuilder : MonoBehaviour
             umaContainer.LoadHead(asset);
 
             //Load Physics
-            if (isDefaultHead)
+            // Load head CySpring physics.
+            //角色实际加载了哪个头，就必须加载同一个头目录下的 cloth。
+            string actualHeadCostumeId = isDefaultHead ? "00" : head_costumeId;
+            string headClothPath = $"{UmaDatabaseController.HeadPath}chr{head_id}_{actualHeadCostumeId}/clothes/pfb_chr{head_id}_{actualHeadCostumeId}_cloth00";
+
+            if (Main.AbList.TryGetValue(headClothPath, out UmaDatabaseEntry headClothAsset))
             {
-                var asset1 = Main.AbList[UmaDatabaseController.HeadPath + $"chr{id}_00/clothes/pfb_chr{id}_00_cloth00"];
-                umaContainer.LoadPhysics(asset1);
+                Debug.Log($"[UmaViewerBuilder] Load head physics: {headClothPath}");
+                umaContainer.LoadPhysics(headClothAsset);
             }
             else
             {
-                var asset1 = Main.AbList[UmaDatabaseController.HeadPath + $"chr{head_id}_{head_costumeId}/clothes/pfb_chr{head_id}_{head_costumeId}_cloth00"];
-                umaContainer.LoadPhysics(asset1);
+                string message = $"[UmaViewerBuilder] Head CySpring physics not found: {headClothPath}";
+                Debug.LogError(message);
+                // CySpring 缺失会继续加载角色，但必须通过用户界面的错误级别提示用户。
+                UmaViewerUI.Instance?.ShowMessage($"Head CySpring physics not found:\n{headClothPath}", UIMessageType.Error);
             }
         }
 
-        if (tailId != 0)
+//修改(载入专用尾巴相关)
+        if (tailId > 0)
         {
-            string tailName = $"tail{tailId.ToString().PadLeft(4, '0')}_00";
-            string tailPath = $"3d/chara/tail/{tailName}/";
-            string tailPfb = tailPath + $"pfb_{tailName}";
-            asset = null;
-            Main.AbList.TryGetValue(tailPfb, out asset);
-            if (asset != null)
+            string costumePrefixForTail = $"{id}_{costumeId}";
+            string exclusiveTailName = $"tail{costumePrefixForTail}";
+            string exclusiveTailPath = $"3d/chara/tail/{exclusiveTailName}/";
+            string exclusiveTailPfb = $"{exclusiveTailPath}pfb_{exclusiveTailName}";
+
+            if (Main.AbList.TryGetValue(exclusiveTailPfb, out asset))
             {
-                foreach (var asset2 in UmaViewerMain.Instance.AbChara.Where(a => a.Name.StartsWith($"{tailPath}textures/tex_{tailName}_{head_id}") || a.Name.StartsWith($"{tailPath}textures/tex_{tailName}_0000")))
+                umaContainer.LoadExclusiveTail(asset);
+
+                string clothPath = $"{exclusiveTailPath}clothes/pfb_{exclusiveTailName}_cloth00";
+                if (Main.AbList.TryGetValue(clothPath, out var clothAsset))
                 {
-                    umaContainer.LoadTextures(asset2);
+                    umaContainer.LoadPhysics(clothAsset);
                 }
-
-                umaContainer.LoadTail(asset);
-
-                //Load Physics
-                var asset1 = Main.AbList[$"{tailPath}clothes/pfb_{tailName}_cloth00"];
-                umaContainer.LoadPhysics(asset1);
             }
             else
             {
-                Debug.Log("no tail");
+                string tailName = $"tail{tailId.ToString().PadLeft(4, '0')}_00";
+                string tailPath = $"3d/chara/tail/{tailName}/";
+                string tailPfb = $"{tailPath}pfb_{tailName}";
+                asset = null;
+
+                if (Main.AbList.TryGetValue(tailPfb, out asset) && asset != null)
+                {
+                    foreach (var asset2 in UmaViewerMain.Instance.AbChara.Where(a => a.Name.StartsWith($"{tailPath}textures/tex_{tailName}_{head_id}") || a.Name.StartsWith($"{tailPath}textures/tex_{tailName}_0000")))
+                    {
+                        umaContainer.LoadTextures(asset2);
+                    }
+
+                    umaContainer.LoadTail(asset);
+
+                    string clothPath = $"{tailPath}clothes/pfb_{tailName}_cloth00";
+                    if (Main.AbList.TryGetValue(clothPath, out var clothAsset))
+                    {
+                        umaContainer.LoadPhysics(clothAsset);
+                    }
+                }
+                else
+                {
+                    Debug.Log("no tail");
+                }
             }
         }
 
-        umaContainer.LoadPhysics();
+umaContainer.LoadPhysics();
         umaContainer.SetDynamicBoneEnable(ModelSettings.DynamicBoneEnable);
         umaContainer.LoadFaceMorph(id, costumeId);
         umaContainer.TearControllers.ForEach(a => a.SetDir(a.CurrentDir));
         umaContainer.HeadBone = (GameObject)umaContainer.Body.GetComponent<AssetHolder>()._assetTable["head"];
         umaContainer.EyeHeight = umaContainer.Head.GetComponent<AssetHolder>()._assetTableValue["head_center_offset_y"];
         umaContainer.MergeModel();
+        ApplyNormalCostumeVisibilityOptions(umaContainer);
         umaContainer.SetHeight(-1);
         umaContainer.Initialize(!ModelSettings.IsTPose);
 
@@ -320,7 +311,12 @@ public class UmaViewerBuilder : MonoBehaviour
                 umaContainer.LoadAnimation(entry);
             }
         }
-    }
+
+//修改(载入通用服装ColorSet相关)
+        UI.ClearColorSetButtons();
+        UI.LoadColorSetButtons();
+
+}
 
     private void LoadMobUma(UmaContainerCharacter umaContainer, CharaEntry chara, string costumeId, int bodyid = -1, bool loadMotion = false)
     {
@@ -376,56 +372,14 @@ public class UmaViewerBuilder : MonoBehaviour
         if (asset == null)
         {
             Debug.LogError("No body, can't load!");
+            UmaViewerUI.Instance?.ShowMessage("No body, can't load!", UIMessageType.Error);
             return;
         }
         else if (genericCostume)
         {
-            string texPattern1 = "", texPattern2 = "", texPattern3 = "", texPattern4 = "", texPattern5 = "";
-            switch (costumeId.Split('_')[0])
-            {
-                case "0001":
-                    texPattern1 = $"tex_bdy{costumeIdShort}_00_{skin}_{bust}_0{socks}";
-                    texPattern2 = $"tex_bdy{costumeIdShort}_00_0_{bust}";
-                    texPattern3 = $"tex_bdy{costumeIdShort}_zekken";
-                    texPattern4 = $"tex_bdy{costumeIdShort}_00_waku";
-                    texPattern5 = $"tex_bdy{costumeIdShort}_num";
-                    break;
-                case "0003":
-                    texPattern1 = $"tex_bdy{costumeIdShort}_00_{skin}_{bust}";
-                    texPattern2 = $"tex_bdy{costumeIdShort}_00_0_{bust}";
-                    break;
-                case "0006": //last var is color?
-                    texPattern1 = $"tex_bdy{costumeId}_{skin}_{bust}_0{0}";
-                    texPattern2 = $"tex_bdy{costumeId}_0_{bust}_00_";
-                    break;
-                default:
-                    texPattern1 = $"tex_bdy{costumeId}_{skin}_{bust}";
-                    texPattern2 = $"tex_bdy{costumeId}_0_{bust}";
-                    break;
-            }
-            Debug.Log(texPattern1 + " " + texPattern2);
-            //Load Body Textures
-            foreach (var asset1 in UmaViewerMain.Instance.AbChara.Where(a => a.Name.StartsWith(UmaDatabaseController.BodyPath)
-                && (a.Name.Contains(texPattern1)
-                || a.Name.Contains(texPattern2)
-                || (string.IsNullOrEmpty(texPattern3) ? false : a.Name.Contains(texPattern3))
-                || (string.IsNullOrEmpty(texPattern4) ? false : a.Name.Contains(texPattern4))
-                || (string.IsNullOrEmpty(texPattern5) ? false : a.Name.Contains(texPattern5)))))
-            {
-                umaContainer.LoadTextures(asset1);
-            }
-
-            //Load Body
+            LoadGenericBodyTextures(umaContainer, costumeId, costumeIdShort, skin, bust, socks);
             umaContainer.LoadBody(asset);
-
-            //Load Physics
-            if (Main.AbList.TryGetValue(UmaDatabaseController.BodyPath + $"bdy{costumeIdShort}/clothes/pfb_bdy{costumeIdShort}_cloth00", out _))
-            {
-                var asset1 = Main.AbList[UmaDatabaseController.BodyPath + $"bdy{costumeIdShort}/clothes/pfb_bdy{costumeIdShort}_cloth00"];
-                umaContainer.LoadPhysics(asset1);
-                asset1 = Main.AbList[UmaDatabaseController.BodyPath + $"bdy{costumeIdShort}/clothes/pfb_bdy{costumeIdShort}_bust{bust}_cloth00"];
-                umaContainer.LoadPhysics(asset1);
-            }
+            LoadGenericBodyPhysics(umaContainer, costumeIdShort, bust);
         }
         else
         {
@@ -457,8 +411,7 @@ public class UmaViewerBuilder : MonoBehaviour
         Main.AbList.TryGetValue(hair, out UmaDatabaseEntry hairasset);
         bool isDefaultHead = true;
 
-
-        if (asset != null && hairasset != null)
+if (asset != null && hairasset != null)
         {
             //Load Face And Hair Textures
             foreach (var asset1 in UmaViewerMain.Instance.AbChara.Where(a => a.Name.StartsWith($"{UmaDatabaseController.HeadPath}chr{head_s}_{head_costumeId}/textures")))
@@ -483,16 +436,45 @@ public class UmaViewerBuilder : MonoBehaviour
             umaContainer.MergeHairModel();
 
             //Load Physics
-            if (isDefaultHead)
+            // Load mob hair CySpring physics.
+            string paddedHairId = hairid.PadLeft(3, '0');
+
+            string hairClothPath =
+                $"{UmaDatabaseController.HeadPath}" +
+                $"chr{head_s}_{head_costumeId}/clothes/" +
+                $"pfb_chr{head_s}_{head_costumeId}_hair{paddedHairId}_cloth00";
+
+            if (Main.AbList.TryGetValue(
+                    hairClothPath,
+                    out UmaDatabaseEntry hairClothAsset))
             {
-                if (Main.AbList.TryGetValue($"{UmaDatabaseController.HeadPath}chr{head_s}_00/clothes/pfb_chr{head_s}_00_hair{hairid.PadLeft(3, '0')}_cloth00", out UmaDatabaseEntry asset1))
+                Debug.Log($"[UmaViewerBuilder] Load mob hair physics: {hairClothPath}");
+                umaContainer.LoadPhysics(hairClothAsset);
+            }
+            else
+            {
+                // 部分资源可能使用普通 cloth00，而不是 hairXXX_cloth00。
+                string fallbackHeadClothPath = $"{UmaDatabaseController.HeadPath}chr{head_s}_{head_costumeId}/clothes/pfb_chr{head_s}_{head_costumeId}_cloth00";
+
+                if (Main.AbList.TryGetValue(fallbackHeadClothPath, out UmaDatabaseEntry fallbackHeadClothAsset))
                 {
-                    umaContainer.LoadPhysics(asset1);
+                    // 缺失专用 CySpring 时先报错，仍使用普通头部物理维持可预览状态。
+                    string message = $"[UmaViewerBuilder] Mob hair CySpring is missing. Fallback to head physics: {fallbackHeadClothPath}\nmissing={hairClothPath}";
+                    Debug.LogError(message);
+                    UmaViewerUI.Instance?.ShowMessage($"Mob hair CySpring physics not found. Using fallback physics.\nmissing={hairClothPath}\nfallback={fallbackHeadClothPath}", UIMessageType.Error);
+
+                    umaContainer.LoadPhysics(fallbackHeadClothAsset);
+                }
+                else
+                {
+                    string message = $"[UmaViewerBuilder] Mob head CySpring physics not found.\nhair={hairClothPath}\nfallback={fallbackHeadClothPath}";
+                    Debug.LogError(message);
+                    UmaViewerUI.Instance?.ShowMessage($"Mob head CySpring physics not found.\nhair={hairClothPath}\nfallback={fallbackHeadClothPath}", UIMessageType.Error);
                 }
             }
         }
 
-        if (tailId != 0)
+        if (tailId > 0)
         {
             string tailName = $"tail{tailId.ToString().PadLeft(4, '0')}_00";
             string tailPath = $"3d/chara/tail/{tailName}/";
@@ -506,8 +488,7 @@ public class UmaViewerBuilder : MonoBehaviour
                 }
                 umaContainer.LoadTail(asset);
 
-
-                //Load Physics
+//Load Physics
                 if (Main.AbList.TryGetValue($"{tailPath}clothes/pfb_{tailName}_cloth00", out UmaDatabaseEntry asset2))
                 {
                     umaContainer.LoadPhysics(asset2);
@@ -542,7 +523,11 @@ public class UmaViewerBuilder : MonoBehaviour
                 umaContainer.LoadAnimation(entry);
             }
         }
-    }
+
+//修改(载入通用服装ColorSet相关)
+        UI.ClearColorSetButtons();
+
+}
 
     private void LoadMiniUma(UmaContainerCharacter umaContainer, CharaEntry chara, string costumeId)
     {
@@ -571,6 +556,7 @@ public class UmaViewerBuilder : MonoBehaviour
         if (asset == null)
         {
             Debug.LogError("No body, can't load!");
+            UmaViewerUI.Instance?.ShowMessage("No body, can't load!", UIMessageType.Error);
             return;
         }
         else if (isGeneric)
@@ -639,7 +625,7 @@ public class UmaViewerBuilder : MonoBehaviour
             umaContainer.LoadHead(asset);
         }
 
-        if (tailId != 0)
+        if (tailId > 0)
         {
             string tailName = $"mtail{tailId.ToString().PadLeft(4, '0')}_00";
             string tailPath = $"3d/chara/mini/tail/{tailName}/";
@@ -680,7 +666,11 @@ public class UmaViewerBuilder : MonoBehaviour
         {
             umaContainer.LoadAnimation(asset);
         }
-    }
+
+//修改(载入通用服装ColorSet相关)
+        UI.ClearColorSetButtons();
+
+}
 
     public void LoadProp(UmaDatabaseEntry entry)
     {
@@ -688,253 +678,25 @@ public class UmaViewerBuilder : MonoBehaviour
         UmaAssetManager.UnloadAllBundle();
 
         var prop = new GameObject(Path.GetFileName(entry.Name)).AddComponent<UmaContainerProp>();
-        prop.LoadProp(entry);
+        if (!prop.LoadProp(entry))
+        {
+            Destroy(prop.gameObject);
+            return;
+        }
 
         CurrentOtherContainer = prop;
     }
 
-    public void LoadLive(LiveEntry live, List<LiveCharacterSelect> characters)
+public void LoadAssetPath(string path, Transform SetParent)
     {
-        characters.ForEach(a =>
+        var go = Instantiate(UmaViewerMain.Instance.AbList[path].Get<GameObject>(), SetParent);
+
+        // 统计 missing script 数量并输出一次性汇总警告（避免刷屏）
+        int missingCount = Gallop.Live.StageController.CountMissingScripts(go);
+        if (missingCount > 0)
         {
-            if (a.CharaEntry == null || a.CostumeId == "")
-            {
-                a.CharaEntry = Main.Characters[Random.Range(0, Main.Characters.Count / 2)];
-                a.CostumeId = "0002_00_00";
-            }
-        });//fill empty
-
-        UmaAssetManager.PreLoadAndRun(Director.GetLiveAllVoiceEntry(live.MusicId, characters), 
-        delegate
-        {
-            UmaSceneController.LoadScene("LiveScene",
-            delegate
-            {
-                GameObject MainLive = Instantiate(LiveControllerPrefab);
-                Director mController = MainLive.GetComponentInChildren<Director>();
-                mController.live = live;
-                mController.IsRecordVMD = UI.isRecordVMD;
-                mController.RequireStage = UI.isRequireStage;
-
-                List<GameObject> transferObjs = new List<GameObject>() {
-                            MainLive,
-                            GameObject.Find("ViewerMain"),
-                            GameObject.Find("Directional Light"),
-                            GameObject.Find("GlobalShaderController"),
-                            GameObject.Find("AudioManager")
-                };
-
-                // Move the GameObject (you attach this in the Inspector) to the newly loaded Scene
-                transferObjs.ForEach(o => SceneManager.MoveGameObjectToScene(o, SceneManager.GetSceneByName("LiveScene")));
-                mController.Initialize();
-
-                var actual_member_count = mController._liveTimelineControl.data.worksheetList[0].charaMotSeqList.Count;
-                if (actual_member_count > characters.Count)
-                {
-                    Debug.LogWarning($"actual member count is {actual_member_count} current {characters.Count}");
-                    var actual_characters = new List<LiveCharacterSelect>();
-                    for (int i = 0; i < actual_member_count; i++)
-                    {
-                        actual_characters.Add(characters[i % characters.Count]);
-                    }
-                    characters = actual_characters;
-                }
-                LoadLiveUma(characters);
-
-                var Lyrics = LoadLiveLyrics(live.MusicId);
-                if (Lyrics != null)
-                {
-                    LiveViewerUI.Instance.CurrentLyrics = Lyrics;
-                }
-            },
-            delegate
-            {
-                Director.instance.InitializeUI();
-                Director.instance.InitializeTimeline(characters, UI.LiveMode);
-                Director.instance.InitializeMusic(live.MusicId, characters);
-                Director.instance.Play();
-                LiveViewerUI.Instance.RecordingUI.SetActive(Gallop.Live.Director.instance.IsRecordVMD);
-            });
-        });
-    }
-
-    //Use decrypt function
-    public void LoadLiveSound(int songid, UmaDatabaseEntry SongAwb, bool needLyrics = true)
-    {
-        CurrentLiveSoundAWBIndex = -1; // mix awb together
-        CurrentLiveSoundAWB.Clear();
-        //load character voice
-        if (SongAwb != null)
-        {
-            PlaySound(SongAwb);
-            CurrentLiveSoundAWB.Add(SongAwb);
+            Debug.LogWarning($"[LoadAssetPath] '{path}' 实例化后有 {missingCount} 个 missing script 组件（来自原始游戏的不可用脚本）");
         }
-
-        //load BG
-        string nameVar = $"snd_bgm_live_{songid}_oke";
-        UmaDatabaseEntry BGawb = Main.AbSounds.FirstOrDefault(a => a.Name.Contains(nameVar) && a.Name.EndsWith("awb"));
-        if (BGawb != null)
-        {
-            var BGclip = LoadAudio(BGawb);
-            if (BGclip.Count > 0)
-            {
-                AddAudioSource(BGclip[0]);
-                CurrentLiveSoundAWB.Add(BGawb);
-            }
-        }
-
-        if (needLyrics)
-        {
-            LoadLiveLyrics(songid);
-        }
-    }
-
-    public void loadLivePreviewSound(int songid)
-    {
-        string nameVar = $"snd_bgm_live_{songid}_preview_02";
-        UmaDatabaseEntry previewAwb = Main.AbSounds.FirstOrDefault(a => a.Name.Contains(nameVar) && a.Name.EndsWith("awb"));
-        if (previewAwb != null)
-        {
-            PlaySound(previewAwb, volume : 0.4f, loop : true);
-        }
-    }
-
-    public void PlaySound(UmaDatabaseEntry SongAwb, int subindex = -1, float volume = 1, bool loop = false)
-    {
-        CurrentLyrics.Clear();
-        if (CurrentAudioSources.Count > 0)
-        {
-            var tmp = CurrentAudioSources[0];
-            CurrentAudioSources.Clear();
-            Destroy(tmp.gameObject);
-            UI.AudioSettings.ResetPlayer();
-        }
-        if (subindex == -1)
-        {
-            foreach (AudioClip clip in LoadAudio(SongAwb))
-            {
-                AddAudioSource(clip, volume, loop);
-            }
-        }
-        else
-        {
-            AddAudioSource(LoadAudio(SongAwb)[subindex], volume, loop);
-        }
-
-    }
-
-    public void SetLastAudio(UmaDatabaseEntry AudioAwb, int index)
-    {
-        CurrentLiveSoundAWB.Clear();
-        CurrentLiveSoundAWB.Add(AudioAwb);
-        CurrentLiveSoundAWBIndex = index;
-    }
-
-    private void AddAudioSource(AudioClip clip, float volume = 1, bool loop = false)
-    {
-        AudioSource source;
-        if (CurrentAudioSources.Count > 0)
-        {
-            source = CurrentAudioSources[0].gameObject.AddComponent<AudioSource>();
-        }
-        else
-        {
-            source = new GameObject("SoundController").AddComponent<AudioSource>();
-        }
-        CurrentAudioSources.Add(source);
-        source.clip = clip;
-        source.volume = volume;
-        source.loop = loop;
-        source.Play();
-    }
-
-
-
-    public List<UmaWaveStream> LoadAudioStreams(UmaDatabaseEntry awb)
-    {
-        var streams = new List<UmaWaveStream>();
-        string awbPath = awb.FilePath;
-        if (!File.Exists(awbPath)) return streams;
-
-        FileStream awbFile = File.OpenRead(awbPath);
-        AwbReader awbReader = new AwbReader(awbFile);
-
-        foreach (Wave wave in awbReader.Waves)
-        {
-            var stream = new UmaWaveStream(awbReader, wave.WaveId);
-            streams.Add(stream);
-        }
-         
-
-       return streams;
-    }
-
-    public static List<AudioClip> LoadAudio(UmaDatabaseEntry awb)
-    {
-        List<AudioClip> clips = new List<AudioClip>();
-        string awbPath = awb.FilePath;
-        if (!File.Exists(awbPath)) return clips;
-
-        FileStream awbFile = File.OpenRead(awbPath);
-        AwbReader awbReader = new AwbReader(awbFile);
-
-        foreach (Wave wave in awbReader.Waves)
-        {
-            var stream = new UmaWaveStream(awbReader, wave.WaveId);
-            var sampleProvider = stream.ToSampleProvider();
-
-            int channels = stream.WaveFormat.Channels;
-            int bytesPerSample = stream.WaveFormat.BitsPerSample / 8;
-            int sampleRate = stream.WaveFormat.SampleRate;
-
-            AudioClip clip = AudioClip.Create(
-                Path.GetFileNameWithoutExtension(awb.Name) + "_" + wave.WaveId.ToString(),
-                (int)(stream.Length / channels / bytesPerSample),
-                channels,
-                sampleRate,
-                true,
-                data => sampleProvider.Read(data, 0, data.Length),
-                position => stream.Position = position * channels * bytesPerSample);
-
-            clips.Add(clip);
-        }
-
-        return clips;
-    }
-
-    public List<UmaLyricsData> LoadLiveLyrics(int songid)
-    {
-        if (CurrentLyrics.Count > 0) CurrentLyrics.Clear();
-
-        string lyricsVar = $"live/musicscores/m{songid}/m{songid}_lyrics";
-        UmaDatabaseEntry lyricsAsset = Main.AbList[lyricsVar];
-        AssetBundle bundle = UmaAssetManager.LoadAssetBundle(lyricsAsset);
-        TextAsset asset = bundle.LoadAsset<TextAsset>(Path.GetFileNameWithoutExtension(lyricsVar));
-        string[] lines = asset.text.Split("\n"[0]);
-
-        for (int i = 1; i < lines.Length; i++)
-        {
-            string[] words = lines[i].Split(',');
-            if (words.Length > 0)
-            {
-                try
-                {
-                    UmaLyricsData lyricsData = new UmaLyricsData()
-                    {
-                        time = float.Parse(words[0]) / 1000,
-                        text = (words.Length > 1) ? words[1] : ""
-                    };
-                    CurrentLyrics.Add(lyricsData);
-                }
-                catch { }
-            }
-        }
-        return CurrentLyrics;
-    }
-
-    public void LoadAssetPath(string path, Transform SetParent)
-    {
-        Instantiate(UmaViewerMain.Instance.AbList[path].Get<GameObject>(), SetParent);
     }
    
     public void SetPreviewCamera(AnimationClip clip)
@@ -959,35 +721,26 @@ public class UmaViewerBuilder : MonoBehaviour
 
     public Sprite LoadCharaIcon(string id)
     {
-        string value = $"chara/chr{id}/chr_icon_{id}";
-        if (UmaViewerMain.Instance.AbList.TryGetValue(value, out UmaDatabaseEntry entry))
-        {
-            AssetBundle assetBundle = UmaAssetManager.LoadAssetBundle(entry, true);
-            if (assetBundle.Contains($"chr_icon_{id}"))
-            {
-                Texture2D texture = (Texture2D)assetBundle.LoadAsset($"chr_icon_{id}");
-                Sprite sprite = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height), Vector2.zero);
-                assetBundle.Unload(false);
-                return sprite;
-            }
-        }
-        return null;
+        string assetName = $"chr_icon_{id}";
+        return UmaViewerMain.Instance.AbList.TryGetValue($"chara/chr{id}/{assetName}", out var entry) ? LoadSpriteFromEntry(entry, assetName) : null;
     }
 
     public Sprite LoadMobCharaIcon(string id)
     {
-        string value = $"mob/mob_chr_icon_{id}_000001_01";
-        if (UmaViewerMain.Instance.AbList.TryGetValue(value, out UmaDatabaseEntry entry))
+        string assetName = $"mob_chr_icon_{id}_000001_01";
+        return UmaViewerMain.Instance.AbList.TryGetValue($"mob/{assetName}", out var entry) ? LoadSpriteFromEntry(entry, assetName) : null;
+    }
+
+    private Sprite LoadSpriteFromEntry(UmaDatabaseEntry entry, string assetName)
+    {
+        if (entry == null) return null;
+        AssetBundle assetBundle = UmaAssetManager.LoadAssetBundle(entry, true);
+        if (assetBundle != null && assetBundle.Contains(assetName))
         {
-            string path = entry.FilePath;
-            AssetBundle assetBundle = UmaAssetManager.LoadAssetBundle(entry, true);
-            if (assetBundle.Contains($"mob_chr_icon_{id}_000001_01"))
-            {
-                Texture2D texture = (Texture2D)assetBundle.LoadAsset($"mob_chr_icon_{id}_000001_01");
-                Sprite sprite = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height), Vector2.zero);
-                assetBundle.Unload(false);
-                return sprite;
-            }
+            Texture2D texture = (Texture2D)assetBundle.LoadAsset(assetName);
+            Sprite sprite = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height), Vector2.zero);
+            UmaAssetManager.UnloadAssetBundle(entry, false);
+            return sprite;
         }
         return null;
     }
@@ -997,29 +750,11 @@ public class UmaViewerBuilder : MonoBehaviour
         AssetBundle assetBundle = UmaAssetManager.LoadAssetBundle(item, true);
         Texture2D texture = (Texture2D)assetBundle.LoadAsset(assetBundle.GetAllAssetNames()[0]);
         Sprite sprite = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height), Vector2.zero);
-        assetBundle.Unload(false);
+        UmaAssetManager.UnloadAssetBundle(item, false);
         return sprite;
     }
 
-    public Sprite LoadLiveIcon(int musicid)
-    {
-        string value = $"live/jacket/jacket_icon_l_{musicid}";
-
-        if (UmaViewerMain.Instance.AbList.TryGetValue(value, out UmaDatabaseEntry entry))
-        {
-            AssetBundle assetBundle = UmaAssetManager.LoadAssetBundle(entry, true);
-            if (assetBundle.Contains($"jacket_icon_l_{musicid}"))
-            {
-                Texture2D texture = (Texture2D)assetBundle.LoadAsset($"jacket_icon_l_{musicid}");
-                Sprite sprite = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height), Vector2.zero);
-                assetBundle.Unload(false);
-                return sprite;
-            }
-        }
-        return null;
-    }
-
-    public void UnloadProp()
+public void UnloadProp()
     {
         if (CurrentOtherContainer != null)
         {
@@ -1087,4 +822,175 @@ public class UmaViewerBuilder : MonoBehaviour
             AnimationCamera.fieldOfView = fov;
         }
     }
+
+private bool _dumpedNormalRenderers = false;
+
+private void ApplyNormalCostumeVisibilityOptions(UmaContainerCharacter uma)
+{
+    if (uma == null) return;
+
+    if (DumpNormalRenderersOnce && !_dumpedNormalRenderers)
+    {
+        DumpBodyRenderersAndMaterials(uma);
+        _dumpedNormalRenderers = true;
+    }
+
+    switch (NormalHideMode)
+    {
+        case NormalCostumeHideMode.HideAllBodyRenderers:
+            HideAllBodyRenderers(uma);
+            break;
+        case NormalCostumeHideMode.HideByNameOrMaterial:
+            HideCostumeRenderersByNameOrMaterial(uma);
+            break;
+        default:
+            break;
+    }
+}
+
+private void HideAllBodyRenderers(UmaContainerCharacter uma)
+{
+    // Clothes are typically baked into the body prefab, so hiding Body renderers hides "costume" too.
+    var body = uma.Body;
+    if (!body) return;
+
+    foreach (var r in body.GetComponentsInChildren<Renderer>(true))
+        r.enabled = false;
+}
+
+private void HideCostumeRenderersByNameOrMaterial(UmaContainerCharacter uma)
+{
+    // Conservative: hide only renderers that look like clothes, and avoid anything that looks like skin/body/face/hair.
+    // Tune NormalClothKeywords / NormalBodyKeywords after checking Dump logs.
+    var root = uma.gameObject;
+    if (!root) return;
+
+    foreach (var r in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+    {
+        if (r == null) continue;
+
+        bool looksCloth = MatchesAny(r.name, NormalClothKeywords) || MaterialsMatchAny(r.sharedMaterials, NormalClothKeywords);
+        if (!looksCloth) continue;
+
+        bool looksBody = MatchesAny(r.name, NormalBodyKeywords) || MaterialsMatchAny(r.sharedMaterials, NormalBodyKeywords);
+        if (looksBody) continue;
+
+        r.enabled = false;
+    }
+}
+
+private void DumpBodyRenderersAndMaterials(UmaContainerCharacter uma)
+{
+    if (uma == null) return;
+    var body = uma.Body;
+    if (!body)
+    {
+        Debug.LogWarning("[UmaViewerBuilder] DumpNormalRenderersOnce: Body is null.");
+        return;
+    }
+
+    var sb = new StringBuilder();
+    var renderers = body.GetComponentsInChildren<Renderer>(true);
+    sb.AppendLine($"[UmaViewerBuilder] Body renderer dump: {renderers.Length} renderers under {body.name}");
+
+    foreach (var r in renderers)
+    {
+        sb.Append($"- {r.GetType().Name}: {r.name}  mats=[");
+        var mats = r.sharedMaterials;
+        if (mats != null)
+        {
+            for (int i = 0; i < mats.Length; i++)
+            {
+                var m = mats[i];
+                sb.Append(m ? m.name : "null");
+                if (i < mats.Length - 1) sb.Append(", ");
+            }
+        }
+        sb.AppendLine("]");
+    }
+
+    Debug.Log(sb.ToString());
+}
+
+private static bool MatchesAny(string value, string[] keywords)
+{
+    if (string.IsNullOrEmpty(value) || keywords == null) return false;
+    var v = value.ToLowerInvariant();
+    for (int i = 0; i < keywords.Length; i++)
+    {
+        var k = keywords[i];
+        if (string.IsNullOrEmpty(k)) continue;
+        if (v.Contains(k.ToLowerInvariant())) return true;
+    }
+    return false;
+}
+
+private static bool MaterialsMatchAny(Material[] materials, string[] keywords)
+{
+    if (materials == null || keywords == null) return false;
+    for (int i = 0; i < materials.Length; i++)
+    {
+        var m = materials[i];
+        if (!m) continue;
+        if (MatchesAny(m.name, keywords)) return true;
+    }
+    return false;
+}
+
+    /// <summary>
+    /// 加载通用服装身体贴图（复用自 LoadNormalUma 与 LoadMobUma）
+    /// </summary>
+    private void LoadGenericBodyTextures(UmaContainerCharacter umaContainer, string costumeId, string costumeIdShort, string skin, string bust, string socks)
+    {
+        string texPattern1 = "", texPattern2 = "", texPattern3 = "", texPattern4 = "", texPattern5 = "";
+        switch (costumeId.Split('_')[0])
+        {
+            case "0001":
+                texPattern1 = $"tex_bdy{costumeIdShort}_00_{skin}_{bust}_0{socks}";
+                texPattern2 = $"tex_bdy{costumeIdShort}_00_0_{bust}";
+                texPattern3 = $"tex_bdy{costumeIdShort}_zekken";
+                texPattern4 = $"tex_bdy{costumeIdShort}_00_waku";
+                texPattern5 = $"tex_bdy{costumeIdShort}_num";
+                break;
+            case "0003":
+                texPattern1 = $"tex_bdy{costumeIdShort}_00_{skin}_{bust}";
+                texPattern2 = $"tex_bdy{costumeIdShort}_00_0_{bust}";
+                break;
+            case "0006": // last var is color?
+                texPattern1 = $"tex_bdy{costumeId}_{skin}_{bust}_0{0}";
+                texPattern2 = $"tex_bdy{costumeId}_0_{bust}_00_";
+                break;
+            default:
+                texPattern1 = $"tex_bdy{costumeId}_{skin}_{bust}";
+                texPattern2 = $"tex_bdy{costumeId}_0_{bust}";
+                break;
+        }
+        Debug.Log(texPattern1 + " " + texPattern2);
+        // Load Body Textures
+        foreach (var asset1 in UmaViewerMain.Instance.AbChara.Where(a => a.Name.StartsWith(UmaDatabaseController.BodyPath)
+            && (a.Name.Contains(texPattern1)
+            || a.Name.Contains(texPattern2)
+            || (!string.IsNullOrEmpty(texPattern3) && a.Name.Contains(texPattern3))
+            || (!string.IsNullOrEmpty(texPattern4) && a.Name.Contains(texPattern4))
+            || (!string.IsNullOrEmpty(texPattern5) && a.Name.Contains(texPattern5)))))
+        {
+            umaContainer.LoadTextures(asset1);
+        }
+    }
+
+    /// <summary>
+    /// 加载通用服装布料物理（复用自 LoadNormalUma 与 LoadMobUma）
+    /// </summary>
+    private void LoadGenericBodyPhysics(UmaContainerCharacter umaContainer, string costumeIdShort, string bust)
+    {
+        if (Main.AbList.TryGetValue(UmaDatabaseController.BodyPath + $"bdy{costumeIdShort}/clothes/pfb_bdy{costumeIdShort}_cloth00", out var cloth00))
+        {
+            umaContainer.LoadPhysics(cloth00);
+            if (Main.AbList.TryGetValue(UmaDatabaseController.BodyPath + $"bdy{costumeIdShort}/clothes/pfb_bdy{costumeIdShort}_bust{bust}_cloth00", out var clothBust))
+            {
+                umaContainer.LoadPhysics(clothBust);
+            }
+        }
+    }
+
 }
