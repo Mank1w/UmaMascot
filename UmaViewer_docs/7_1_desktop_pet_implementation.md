@@ -950,3 +950,27 @@ camY = Lerp(CameraNormalY, ViewerFaceY, k)
 验证：Unity 批处理编译退出码 0、0 个 `error CS`（`verification\tray_autostart_compile.log`）；Win64 构建成功（`verification\tray_autostart_build.log`，`Assembly-CSharp.dll` 已更新）。
 
 **需 GUI 实机确认**：菜单七行完整、蹄铁明暗与注册表一致且重启后保留；点「最小化」后窗口与 3D 模型消失、托盘出现虹之蹄铁图标；托盘左键直接恢复桌宠、右键恢复并弹出菜单（不被失焦逻辑立即收起）；开机启动开启后本机重新启动能自动拉起 exe；退出后托盘图标不残留。
+
+### 24.5 BUG 修复：最小化后应用"凭空消失"（2026-12-13 晚）
+
+**现象**：右键菜单点「最小化」后，桌面 / 任务栏 / 托盘都找不到应用，只剩任务管理器后台进程。
+
+**根因**（运行日志直接定位）：`PetTrayIcon.cs` 把 `GetModuleHandle` 声明成了 `[DllImport("user32.dll")]`，但该函数只在 **kernel32.dll** 导出（已用导出表核实：user32 无此符号，kernel32 有 `GetModuleHandleW`）。托盘线程 `ThreadMain` 第一句 WNDCLASSEX 装配就要 `GetModuleHandle(null)`，P/Invoke 入口点解析失败当场抛异常（Unity Mono 下 message 为 `GetModuleHandle assembly:<unknown assembly> type:<unknown type> member:(null)` 格式的 ExecutionEngineException），线程 1ms 内退出、图标从未 `NIM_ADD`。于是「最小化」把主窗口 `SW_HIDE` 后，托盘侧没有任何唤回入口。
+
+日志证据（`pet_runtime.log`，同日晚间两个构建对比）：
+
+```
+20:18:02 Tray: thread started, icon=horseshoe
+20:18:02 Tray: thread GetModuleHandle assembly:<unknown assembly> ...
+20:18:02 Tray: thread stopped          ← 坏构建：线程即崩
+20:42:59 Tray: thread started, icon=horseshoe
+20:42:59 Tray: icon added, hicon=4720659   ← 修复后：图标成功挂载
+```
+
+**修复**：
+
+1. `PetTrayIcon.cs`：`GetModuleHandle` 改为 `[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]`（`RegisterClassEx` 的 hInstance 与 `ExtractIcon` 回退两处调用同时受益）。
+2. `PetRuntime.MinimizeToTray`：防御性拒绝——若 `PetTrayIcon.IsRunning == false`（P/Invoke 失败、Explorer 崩溃后重挂失败等任何导致托盘不可用的场景），不再隐藏窗口，弹气泡「托盘图标不可用，暂时无法最小化」，保证用户永远有入口。
+3. `PetTrayIcon.AddIcon` 补成功日志（`Tray: icon added`），此后实机验证可直接看日志判断图标是否挂上。
+
+**验证**：Unity 批处理编译退出码 0、0 个 `error CS`；Win64 构建成功（`verification\tray_fix_build.log`）；实机启动 exe 15s 后日志出现 `Tray: icon added, hicon=4720659`，`FindWindow("UmaDesktopPetTrayWindowClass")` 返回有效句柄，托盘消息窗口确在。最小化/唤回的完整交互仍需用户 GUI 实机确认。

@@ -1148,6 +1148,14 @@ namespace DesktopPet
         private void MinimizeToTray()
         {
             if (_trayHidden) return;
+            // 防御：托盘图标线程不在运行（如 P/Invoke 失败、Explorer 崩溃后未能重挂）时
+            // 禁止最小化——否则窗口隐藏后没有任何入口能唤回，应用会"凭空消失"。
+            if (!PetTrayIcon.IsRunning)
+            {
+                PetLog.Write("Tray: minimize rejected, tray icon not running");
+                if (_ui != null) _ui.ShowBubble("托盘图标不可用，暂时无法最小化", 3f);
+                return;
+            }
             _trayHidden = true;
             ForceOverlayWindowCleanup();
             if (_ui != null)

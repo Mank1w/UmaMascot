@@ -149,7 +149,9 @@ namespace DesktopPet
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern uint RegisterWindowMessage(string name);
 
-        [DllImport("user32.dll")]
+        // GetModuleHandle 属 kernel32 导出；曾误声明在 user32 导致 P/Invoke 解析失败、
+        // 托盘线程启动即抛异常（图标从未挂上，最小化后应用无处唤回）。
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr GetModuleHandle(string name);
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -411,6 +413,7 @@ namespace DesktopPet
                 return;
             }
             _iconAdded = true;
+            PetLog.Write("Tray: icon added, hicon=" + _hIcon);
         }
 
         private static void RemoveIcon()
