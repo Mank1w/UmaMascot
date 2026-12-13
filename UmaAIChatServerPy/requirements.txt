@@ -1,0 +1,10 @@
+fastapi==0.163.2
+uvicorn==0.52.4
+pydantic==2.14.3
+httpx==0.28.1
+python-multipart
+pywin32
+psutil
+uiautomation
+tomlkit
+pyinstaller

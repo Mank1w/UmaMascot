@@ -1,0 +1,29 @@
+# 工作区级仓库：只管交接文档、工作日志、名单与轻量源码。
+# 已有独立 git 仓库 / 大体积归档各自管理，避免重复入库。
+
+# 已有独立 .git 仓库（含上游历史）
+/UmaAIChat/
+/UmaAIChatServer/
+/backup/
+
+# 大体积参考归档与打包产物
+/UmaViewer/
+/UmaAIChatServerPy/build/
+/UmaAIChatServerPy/gpt-sovits/
+
+# 本机 IDE / 编辑器缓存
+.vs/
+.idea/
+*.csproj
+*.sln
+
+# 运行产物与临时文件
+*.log
+*.tmp
+*.pyc
+**/__pycache__/
+.DS_Store
+
+# 含真实凭据，禁止入库（保留本机文件，只跟踪 .example 模板）
+/效果演示/api_key.md
+/UmaAIChatServerPy/server.toml

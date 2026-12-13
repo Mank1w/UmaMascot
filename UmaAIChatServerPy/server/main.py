@@ -1,0 +1,54 @@
+"""Python 服务端入口：conda activate backend 后 python server/main.py。"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent.parent)
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import uvicorn  # noqa: E402
+
+from server.app import create_app  # noqa: E402
+from server.catalog import PerformanceCatalog  # noqa: E402
+from server.config import ConfigStore  # noqa: E402
+from server.prompt import PromptBuilder  # noqa: E402
+from server.persona_library import PersonaLibrary  # noqa: E402
+from server.llm import LLMManager  # noqa: E402
+from server.perception.trigger import PendingProactive, PerceptionLoop  # noqa: E402
+from server.tts import TTSManager  # noqa: E402
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="UmaAIChat Python 服务端")
+    parser.add_argument("--config", default=str(ROOT / "server.toml"))
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--work-dir", default=str(ROOT))
+    args = parser.parse_args()
+
+    store = ConfigStore(Path(args.config))
+    catalog = PerformanceCatalog(store)
+    library = PersonaLibrary()
+    prompts = PromptBuilder(store, catalog, library)
+    llm = LLMManager(store, catalog, prompts)
+    tts = TTSManager(store, Path(args.work_dir))
+    pending = PendingProactive(int(store.perception().get("proactive_ttl", 300)))
+    loop = PerceptionLoop(store, llm, pending)
+    app = create_app(store, llm, tts, loop, pending, catalog, prompts)
+
+    port = args.port or int(store.get().get("port", 32679))
+    app.state.actual_port = port
+    config = uvicorn.Config(app, host=args.host, port=port, log_level="info",
+                            access_log=False)
+    server = uvicorn.Server(config)
+    app.state.server = server
+    print(f"[server] {args.host}:{port} config={args.config}", flush=True)
+    server.run()
+
+
+if __name__ == "__main__":
+    main()

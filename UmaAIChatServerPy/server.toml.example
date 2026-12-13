@@ -1,0 +1,51 @@
+# UmaAIChat Python 服务端配置模板（api_key 留空，由设置页写入或本机初始化脚本生成）
+port = 32679
+
+[chat]
+api_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = ""
+model = "qwen-plus"
+proxy = ""
+
+[emotion]
+api_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = ""
+model = "qwen-turbo"
+proxy = ""
+
+[translate]
+api_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = ""
+model = "qwen-turbo"
+proxy = ""
+
+[gpt_sovits]
+enable = false
+path = "D:\\ai\\GPT-SoVITS-v2-240821"
+port = 9880
+bind_ip = "127.0.0.1"
+
+# 自定义设定：名字留空用素材包角色名；称呼留空不特别称呼；text 留空用内置默认人设
+[persona]
+name = ""
+user_title = "训练员"
+text = ""
+memory = ""
+
+# 动作与表情：selected 为设置页展示项（空 = 内置 24 项），disabled 为关闭项 id；
+# 每类最多启用 12 项；emotion_fallback 开启后标记缺失时才额外调用情绪客户端
+[performance]
+selected = []
+disabled = []
+emotion_fallback = false
+
+[perception]
+enabled = false
+sample_interval = 60
+cooldown_seconds = 180
+daily_limit = 30
+stable_count = 2
+proactive_ttl = 300
+use_uia = true
+use_ocr = false
+blacklist = ["QQ.exe", "WeChat.exe", "Weixin.exe", "WXWork.exe", "1Password.exe", "KeePass.exe", "Bitwarden.exe", "密码", "银行", "网银", "无痕", "InPrivate", "Incognito"]
