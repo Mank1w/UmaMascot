@@ -70,6 +70,17 @@
 
 ## 3. 重要资源路径
 
+### 3.0 版本管理（2026-12-13 建立基线）
+
+工作区采用**两层本地仓库**，均打有标签 `baseline-2026-12-13`（指向当前回退后状态），未 push：
+
+| 仓库根 | 管理范围 | 说明 |
+| --- | --- | --- |
+| `D:\UmaAIChat\UmaAIChat` | Unity 工程源码、`Assets/DesktopPet`、`ProjectSettings`、`UmaViewer_docs`、`pet_config.json` | 沿用原有仓库与上游历史（`origin=https://github.com/KLXLjun/UmaAIChat.git`，此前最后提交 `e3c97bf 合并前归档`）；本次基线提交 `b85ec4a` 收录其后 22 轮全部开发成果，共 1006 个文件。忽略 `Library/`、`Builds/`、`Logs/`、`*.log`、IDE 缓存等本机产物 |
+| `D:\UmaAIChat` | `AGENTS.md`、`.workbuddy/memory/` 工作日志、`效果演示/` 权威名单、`UmaAIChatServerPy/` 源码与 `.example` 模板、`_upgrade_umaviewer.py` | 新建 `main` 分支；`.gitignore` 排除已有独立仓库的目录、`backup/`、`UmaViewer/` 大体积归档、`UmaAIChatServerPy/build/` 打包产物及含真实凭据的 `效果演示/api_key.md`、`UmaAIChatServerPy/server.toml` |
+
+两仓库均设 `core.autocrlf=false`（保持工作区原有 LF，避免检出时行尾大面积变化）与仓库级 `user.name=UmaAIChat Dev` / `user.email=dev@localhost`（可按需要改）。后续改动先在对应仓库提交；回退优先用 `git diff` / `git revert` / `git checkout <tag>`，不再手工还原。
+
 ### 3.1 工程与工具
 
 | 类别                | 路径                                                   | 说明                                                            |
