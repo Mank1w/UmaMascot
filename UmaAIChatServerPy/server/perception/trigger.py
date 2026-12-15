@@ -112,6 +112,7 @@ class PerceptionLoop(threading.Thread):
             self.last_reason = text
 
     def _tick(self) -> None:
+        snap = self.memory.snapshot() if self.memory else None
         cfg = self.store.perception()
         self.pending.set_ttl(int(cfg.get("proactive_ttl", 300)))
         if not cfg.get("enabled"):
@@ -158,17 +159,18 @@ class PerceptionLoop(threading.Thread):
         # §5.1：通过全部筛选后，在 generate_proactive 前交付一次屏幕样本用于记忆提取。
         capture_version = time.time()
         if self.memory is not None:
-            snap = self.memory.snapshot()
+            if snap != self.memory.snapshot():
+                return
             self.memory.offer_screen(snap["role"], snap["epoch"], snap["revision"],
                                      shot, int(capture_version))
 
-        reply = self.llm.generate_proactive(shot["summary"])
+        reply = self.llm.generate_proactive(shot["summary"], snapshot=snap)
         with self.lock:
             self.daily_count += 1
         if reply.get("Error") or not reply.get("Message"):
             self._reason("主动发言生成失败：" + str(reply.get("Error", "空回复"))[:80])
             return
-        self.pending.push({"Message": reply["Message"],
+        item = {"Message": reply["Message"],
                            "Emotion": reply.get("Emotion", "默认"),
                            "Translate": reply.get("Translate", ""),
                            "Action": reply.get("Action", ""),
@@ -176,7 +178,14 @@ class PerceptionLoop(threading.Thread):
                            "ActionAsset": reply.get("ActionAsset", ""),
                            "ActionMiniAsset": reply.get("ActionMiniAsset", ""),
                            "FaceAsset": reply.get("FaceAsset", ""),
-                           "FaceMiniAsset": reply.get("FaceMiniAsset", "")})
+                           "FaceMiniAsset": reply.get("FaceMiniAsset", "")}
+        if self.memory is not None:
+            with self.memory.lock:
+                if snap != self.memory.snapshot() or not self.store.perception().get("enabled"):
+                    return
+                self.pending.push(item)
+        else:
+            self.pending.push(item)
         self._reason("已生成主动发言：" + shot["process"])
 
     def run(self) -> None:

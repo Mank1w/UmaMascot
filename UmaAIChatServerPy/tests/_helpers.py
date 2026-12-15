@@ -33,7 +33,7 @@ class FakeClient:
         self.calls: list[dict] = []
         self.default = FakeResp("默认回复。[动作:无][表情:默认]")
 
-    def post(self, url, json=None):
+    def post(self, url, json=None, timeout=None):
         self.calls.append(json or {})
         if self.responses:
             r = self.responses.pop(0)

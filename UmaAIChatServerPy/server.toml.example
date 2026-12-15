@@ -44,7 +44,7 @@ emotion_fallback = false
 # 三者须满足 context_window - reply_reserve - safety_margin >= 1024。
 # 无效时整组预算回退默认值。下方三个布尔开关可在设置页修改。
 [memory]
-context_window = 8192
+context_window = 65536
 reply_reserve = 768
 safety_margin = 512
 enabled = true

@@ -99,9 +99,7 @@ def screen_standardize(shot: dict, blacklist: list[str]) -> dict | None:
                 hints.append(w)
                 allowed.add(code)
                 break
-    if not allowed:
-        return None
-    if shot.get("use_ocr") and shot.get("lines_mixed"):
+    if shot.get("use_ocr"):
         # 无法区分 OCR 来源时忽略全部 lines，只用进程名与标题（上层负责置位）。
         lines: list[str] = []
     else:
@@ -111,10 +109,13 @@ def screen_standardize(shot: dict, blacklist: list[str]) -> dict | None:
             continue
         low = line.lower()
         for code, (words, _) in SCREEN_HINTS.items():
-            if any(w.lower() in low for w in words):
-                hints.append(line)
+            match = next((w for w in words if w.lower() in low), None)
+            if match:
+                hints.append(match)
                 allowed.add(code)
                 break
+    if not allowed:
+        return None
     # 去重、截断，绝不把原始行写入样本。
     seen: set[str] = set()
     clean_hints = []
@@ -130,13 +131,10 @@ def screen_standardize(shot: dict, blacklist: list[str]) -> dict | None:
 
 def chat_sentences(text: str) -> list[str]:
     """§5.1：按句分隔，最多末尾 3 个完整句，各 <= 160 字。"""
-    parts = [s.strip() for s in re.split(r"[\n。！？!?]+", text or "") if s.strip()]
-    out = []
-    for s in parts[-3:]:
-        if len(s) > 160:
-            s = s[-160:]
-        out.append(s)
-    return out
+    if any(bad in text for bad in _CHAT_BAD):
+        return []
+    parts = [part.strip() for part in re.split(r"[\n。！!]+|(?<=[？?])", text) if part.strip()]
+    return [s for s in parts[-3:] if len(s) <= 160]
 
 
 def chat_acceptable(sentence: str) -> bool:
@@ -211,7 +209,8 @@ class MemoryExtractor:
         self.store = store
         self.config = config
         self.llm = llm
-        self.lock = threading.RLock()
+        self.lock = state.lock
+        self.next_cleanup = time.monotonic() + 3600
         self.chat_queue: list[Sample] = []
         self.screen_queue: list[Sample] = []
         self.seq = 0
@@ -231,6 +230,12 @@ class MemoryExtractor:
         self.wake_event.set()
         if self.thread.is_alive():
             self.thread.join(timeout=1.0)
+
+    def discard(self):
+        with self.lock:
+            self.chat_queue.clear()
+            self.screen_queue.clear()
+            self._retry_chat = self._retry_screen = None
 
     def notify(self) -> None:
         self.wake_event.set()
@@ -261,7 +266,7 @@ class MemoryExtractor:
                      shot: dict, captured_at: int) -> bool:
         """§5.3：感知循环通过全部筛选后调用一次；返回是否成功入队。"""
         cfg = self.config.perception()
-        payload = screen_standardize(shot, list(cfg.get("blacklist", [])))
+        payload = screen_standardize(dict(shot, use_ocr=cfg.get("use_ocr")), list(cfg.get("blacklist", [])))
         if payload is None:
             return False
         with self.lock:
@@ -332,7 +337,10 @@ class MemoryExtractor:
 
     def _valid_context(self, batch: Batch) -> bool:
         """入队、发请求前、提交时复核版本 / 角色 / 开关。"""
-        if not batch.items:
+        if self.stop_event.is_set() or not batch.items:
+            return False
+        if any(s.epoch != batch.epoch or s.revision != batch.revision
+               or time.monotonic() - s.queued_mono > SAMPLE_MAX_AGE for s in batch.items):
             return False
         snap = self.state.snapshot()
         if snap["role"] != batch.items[0].role:
@@ -398,6 +406,9 @@ class MemoryExtractor:
                 self._consume(queue, batch.items)
             return
 
+        batch.items = items
+        if not self._valid_context(batch):
+            return
         status, text, usage = self._post(system, user_text)
         if status == 0 or status == 429 or status >= 500:
             # 网络错误 / 限流 / 服务端错误：10 分钟后至多重试一次。
@@ -405,6 +416,8 @@ class MemoryExtractor:
                 with self.lock:
                     queue = self.chat_queue if batch.source == "chat" else self.screen_queue
                     self._consume(queue, batch.items)
+                    if not self._valid_context(batch):
+                        return
                     retry = Batch(batch.source, batch.items[0].role,
                                   batch.items[0].epoch, batch.items[0].revision,
                                   batch.items, retry_at=time.monotonic() + RETRY_DELAY,
@@ -418,39 +431,38 @@ class MemoryExtractor:
 
         # 已知消耗单独累计到 extraction_tokens，同时计入进程总消耗。
         if usage:
-            from ..llm import _num
-            total = _num(usage.get("prompt_tokens")) + _num(usage.get("completion_tokens"))
+            from ..llm import _usage
+            total = _usage(usage)[2]
             self.extraction_tokens += total
             if hasattr(self.llm, "add_extraction_usage"):
                 self.llm.add_extraction_usage(total)
 
-        # 提交前再次复核版本；无效则消费不写回。
-        if not self._valid_context(batch):
-            with self.lock:
+        with self.lock:
+            # 提交前再次复核版本；无效则消费不写回。
+            if not self._valid_context(batch):
                 queue = self.chat_queue if batch.source == "chat" else self.screen_queue
                 self._consume(queue, batch.items)
-            return
+                return
 
-        by_id = {s.sample_id: s for s in items}
-        if batch.source == "chat":
-            picked = parse_chat_response(text, valid_ids)
-            for sid in picked:
-                s = by_id.get(sid)
-                if s is None or not chat_acceptable(s.text) or is_sensitive(s.text):
-                    continue
-                self.store.upsert_auto(s.role, "chat", s.text, s.captured_at)
-        else:
-            picked = parse_screen_response(text, allowed)
-            for sid, act in picked.items():
-                s = by_id.get(sid)
-                if s is None:
-                    continue
-                label = SCREEN_HINTS[act][1]
-                if is_sensitive(label):
-                    continue
-                self.store.upsert_auto(s.role, "screen", label, s.captured_at)
+            by_id = {s.sample_id: s for s in items}
+            if batch.source == "chat":
+                picked = parse_chat_response(text, valid_ids)
+                for sid in sorted(picked):
+                    s = by_id.get(sid)
+                    if s is None or not chat_acceptable(s.text) or is_sensitive(s.text):
+                        continue
+                    self.store.upsert_auto(s.role, "chat", s.text, s.captured_at)
+            else:
+                picked = parse_screen_response(text, allowed)
+                for sid, act in picked.items():
+                    s = by_id.get(sid)
+                    if s is None:
+                        continue
+                    label = SCREEN_HINTS[act][1]
+                    if is_sensitive(label):
+                        continue
+                    self.store.upsert_auto(s.role, "screen", label, s.captured_at)
 
-        with self.lock:
             queue = self.chat_queue if batch.source == "chat" else self.screen_queue
             self._consume(queue, batch.items)
 
@@ -469,19 +481,23 @@ class MemoryExtractor:
 
     def _tick(self) -> None:
         now = time.monotonic()
+        if now >= self.next_cleanup:
+            self.store.purge_expired()
+            self.next_cleanup = now + 3600
+        if self.state.has_pending_user() or not self.store.available:
+            return
+        retry = None
         with self.lock:
             self._expire(self.chat_queue)
             self._expire(self.screen_queue)
-            # 到期的重试批次优先。
             for name in ("_retry_chat", "_retry_screen"):
-                retry = getattr(self, name, None)
-                if retry is not None and retry.retry_at <= now:
+                item = getattr(self, name, None)
+                if item is not None and item.retry_at <= now:
                     setattr(self, name, None)
-                    if self._valid_context(retry):
-                        self._process(retry)
-                    return
-        # 主队列有等待或正在处理的用户任务时推迟一个检查周期。
-        if self.state.has_pending_user():
+                    retry = item
+                    break
+        if retry is not None:
+            self._process(retry)
             return
         cfg = self.config.memory()
         candidates: list[tuple[str, float, Batch]] = []
@@ -498,7 +514,7 @@ class MemoryExtractor:
                     candidates.append(("screen", self.screen_queue[0].queued_mono,
                                        Batch("screen", batch[0].role, batch[0].epoch,
                                              batch[0].revision, batch)))
-        if not candidates:
+        if not candidates or self.store.count() >= 99:
             return
         candidates.sort(key=lambda x: x[1])  # 等待最久的优先
         source, _, chosen = candidates[0]

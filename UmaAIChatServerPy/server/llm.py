@@ -40,7 +40,7 @@ class Task:
     callback: Callable[[dict], None] | None = None
     created: float = field(default_factory=time.time)
     deadline: float = 0.0
-    cancel: threading.Event | None = None
+    cancel: threading.Event = field(default_factory=threading.Event)
     epoch: int | None = None
     revision: int | None = None
 
@@ -89,6 +89,7 @@ class LLMManager:
     def add_extraction_usage(self, total: int) -> None:
         with self.lock:
             self.session_tokens += max(0, int(total))
+            self.extraction_tokens += max(0, int(total))
 
     def rebuild_clients(self, changes: dict | None = None) -> None:
         with self.lock:
@@ -119,19 +120,21 @@ class LLMManager:
     def set_current_chara(self, name: str) -> bool:
         """同步当前角色；角色变化时由 MemoryService 增加 epoch 并清空上下文。"""
         value = (name or "").strip()
-        if not value:
+        if not value or value == "*":
             return False
-        with self.lock:
-            self.current_chara_name = value
         if self.memory is not None:
-            return self.memory.sync_chara(value)
+            with self.memory.lock:
+                changed = self.memory.sync_chara(value)
+                self.current_chara_name = value
+                return changed
+        self.current_chara_name = value
         return True
 
     # ------------------------------------------------------------ 提交 / 等待
     def submit(self, task: Task, deadline: float = CLIENT_DEADLINE) -> dict:
         box: dict = {}
         done = threading.Event()
-        cancel = threading.Event()
+        cancel = task.cancel
 
         def cb(result: dict) -> None:
             box.update(result)
@@ -139,13 +142,20 @@ class LLMManager:
 
         task.callback = cb
         task.deadline = time.monotonic() + deadline
-        task.cancel = cancel
+        if self.memory is not None:
+            with self.memory.lock:
+                if task.epoch is None:
+                    task.epoch = self.memory.epoch
+                    task.revision = self.memory.revision
+                if task.source == "user":
+                    self.memory.pending_user += 1
         self.queue.put(task)
         # 等待完成；超时或客户端断开由路由层设置 cancel。
         while not done.wait(timeout=0.5):
             if cancel.is_set():
                 break
-            if time.monotonic() > task.deadline + 5:
+            if time.monotonic() >= task.deadline:
+                cancel.set()
                 break
         return box or _error("LLM 请求超时", "CANCELLED")
 
@@ -162,6 +172,9 @@ class LLMManager:
                 result = _error(e.message, e.code)
             except Exception as e:
                 result = _error("LLM 处理异常: " + type(e).__name__, "UPSTREAM_FAILED")
+            finally:
+                if self.memory is not None and task.source == "user":
+                    self.memory.release_pending()
             if task.callback:
                 try:
                     task.callback(result)
@@ -180,60 +193,35 @@ class LLMManager:
         if mem is None:
             return _error("记忆服务未初始化", "UPSTREAM_FAILED")
 
-        # 捕获 epoch / revision；排队中的任务按执行时的最新记忆检索。
+        # 绑定排队时的角色，执行时重新检索当下有效的记忆。
         with mem.lock:
             epoch, revision = mem.epoch, mem.revision
-        task.epoch, task.revision = epoch, revision
+            if (self._expired(task) or task.epoch != epoch
+                    or (proactive and task.revision != revision)):
+                return _error("请求已过期", "CANCELLED")
+            task.revision = revision
+            plan = mem.prepare(task.prompt, proactive=proactive, system_override=task.system_prompt)
 
-        if self._expired(task):
-            return _error("请求已过期", "CANCELLED")
-
-        try:
-            plan = mem.prepare(
-                task.prompt, proactive=proactive,
-                system_override=task.system_prompt,
-                now_mono=time.monotonic(),
-            )
-        except Exception:
-            mem.release_pending()
-            raise
-
-        if self._expired(task):
-            mem.release_pending()
-            return _error("请求已过期", "CANCELLED")
-
-        messages = plan.messages
-        ok, raw, chat_usage = self.request_chat(messages, task=task)
+        ok, raw, chat_usage = self.request_chat(plan.messages, task=task)
+        if not ok and self._last_code == "CONTEXT_LIMIT":
+            # 仅用原始系统设定与本次提问重试；成功时提交对应的压缩计划。
+            with mem.lock:
+                if epoch != mem.epoch or revision != mem.revision or self._expired(task):
+                    return _error("请求已过期", "CANCELLED")
+                simple = mem.prepare(task.prompt, proactive=proactive,
+                                     system_override=task.system_prompt, forced=True)
+            if simple.messages != plan.messages:
+                plan = simple
+                ok, raw, chat_usage = self.request_chat(plan.messages, task=task, single=True)
         if not ok:
-            mem.release_pending()
-            code = getattr(self, "_last_code", "UPSTREAM_FAILED")
-            if code == "CONTEXT_LIMIT":
-                # 上游明确超限：仅用完整基础 system + 本次 user 重试一次。
-                simple = [{
-                    "role": "system",
-                    "content": self.prompts.system_prompt(self.current_chara_name,
-                                                          proactive=proactive),
-                }, {"role": "user", "content": task.prompt}]
-                if cost_of(simple) != cost_of(messages):
-                    ok2, raw2, usage2 = self.request_chat(simple, task=task, single=True)
-                    if ok2:
-                        chat_usage = usage2
-                        raw = raw2
-                        plan.kept = []  # 旧原文全部进入压缩，不带入
-                        ok = True
-                    else:
-                        return _error("请核对记忆配置中的上下文窗口设置", "CONTEXT_LIMIT")
-                else:
-                    return _error("请核对记忆配置中的上下文窗口设置", "CONTEXT_LIMIT")
-            if not ok:
-                return _error(raw, code)
+            if self._last_code == "CONTEXT_LIMIT":
+                return _error("请核对记忆配置中的上下文窗口设置", "CONTEXT_LIMIT")
+            return _error(raw, self._last_code)
         if self._expired(task):
-            mem.release_pending()
             return _error("请求已过期", "CANCELLED")
 
         message, action, face = self.prompts.parse_reply(raw)
         if not message:
-            mem.release_pending()
             return _error("回复为空", "EMPTY_REPLY")
 
         result = {"Message": message, "Emotion": action["name"] if action else "默认",
@@ -270,10 +258,11 @@ class LLMManager:
                        "SessionTokens": session_tokens})
 
         # 正常回复才提交；revision 变化时正常显示，但跳过写回与提取。
-        revision_ok = mem.snapshot()["revision"] == revision
-        if not proactive and revision_ok:
-            mem.commit(plan, task.prompt, message, epoch=epoch, revision=revision)
-        mem.release_pending()
+        with mem.lock:
+            if self._expired(task) or mem.epoch != epoch or (proactive and mem.revision != revision):
+                return _error("请求已过期", "CANCELLED")
+            if not proactive and mem.revision == revision:
+                mem.commit(plan, plan.messages[-1]["content"], message, epoch=epoch, revision=revision)
         return result
 
     # ------------------------------------------------------------ 请求
@@ -300,11 +289,19 @@ class LLMManager:
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         last = ""
-        for attempt in range(3):
+        for attempt in range(1 if single else 3):
             if task is not None and self._expired(task):
                 return False, "请求已过期", {}
+            if task and self.memory:
+                snap = self.memory.snapshot()
+                if task.epoch != snap["epoch"] or task.revision != snap["revision"]:
+                    self._last_code = "CANCELLED"
+                    return False, "请求已过期", {}
             try:
-                r = client.post(url, json=payload)
+                timeout = self.request_timeout
+                if task and task.deadline:
+                    timeout = max(0.1, min(timeout, task.deadline - time.monotonic()))
+                r = client.post(url, json=payload, timeout=timeout)
                 if r.status_code == 200:
                     data = r.json()
                     return True, data["choices"][0]["message"]["content"] or "", data.get("usage", {}) or {}
@@ -323,6 +320,7 @@ class LLMManager:
 
     def request_chat(self, messages: list[dict], task: Task | None = None,
                      single: bool = False) -> tuple[bool, str, dict]:
+        self._last_code = "UPSTREAM_FAILED"
         cfg = self.store.memory()
         return self._request("chat", messages, task=task, single=single,
                              max_tokens=int(cfg["reply_reserve"]))
@@ -354,14 +352,12 @@ class LLMManager:
         ])
         return (content if ok else ""), usage
 
-    def generate_proactive(self, summary: str) -> dict:
+    def generate_proactive(self, summary: str, snapshot: dict | None = None) -> dict:
         with self.lock:
             chara = self.current_chara_name
         # 不设 system_prompt：由 prepare 的 proactive 分支注入 PROACTIVE_RULES 与记忆检索。
         task = Task(prompt=summary, source="proactive", chara_name=chara)
+        if snapshot is not None:
+            task.epoch = snapshot["epoch"]
+            task.revision = snapshot["revision"]
         return self.submit(task)
-
-
-def cost_of(messages: list[dict]) -> int:
-    """本地字节估算的轻量实现，仅用于判断精简请求是否与原文完全相同。"""
-    return sum(len((m.get("content") or "").encode("utf-8")) for m in messages)

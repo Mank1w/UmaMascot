@@ -447,19 +447,13 @@ class MemoryStore:
 
     def delete(self, mid: str) -> bool:
         """事务中真正删除一行；重复删除返回 False。"""
-        if not self.available or not _valid_id(mid):
+        if not self.available:
+            raise sqlite3.OperationalError("memory store unavailable")
+        if not _valid_id(mid):
             return False
+        conn = self._connect()
         try:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                cur = conn.execute("DELETE FROM memories WHERE id = ?", (mid,))
-                conn.commit()
-                return cur.rowcount > 0
-            except Exception:
-                conn.rollback()
-                return False
-            finally:
-                conn.close()
-        except Exception:
-            return False
+            with conn:
+                return conn.execute("DELETE FROM memories WHERE id = ?", (mid,)).rowcount > 0
+        finally:
+            conn.close()

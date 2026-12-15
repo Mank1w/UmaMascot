@@ -14,7 +14,6 @@ from typing import Any, Callable
 
 from .store import is_sensitive
 
-MAX_TURNS = 16
 ROTATE_AFTER_SECONDS = 6 * 3600  # 21600 秒
 EXCERPT_EXPIRE_TURNS = 32
 DIGEST_LIMIT = 640
@@ -131,6 +130,8 @@ def _sentence_excerpt(turn: Turn, speaker: str, sentence: str) -> Excerpt | None
     score = 1 if speaker == "用户" else 0
     if any(s in sentence for s in signals):
         score = 3 if speaker == "用户" else 2
+    if score == 0:
+        return None
     if truncated:
         score = max(1, score - 1)
     return Excerpt(seq=turn.seq, speaker=speaker, text=sentence,
@@ -145,14 +146,9 @@ def _best_per_turn(turn: Turn) -> list[Excerpt]:
         candidates = [c for c in candidates if c is not None]
         if not candidates:
             continue
-        best = max(candidates, key=lambda c: (c.priority, c.seq))
+        best = max(reversed(candidates), key=lambda c: c.priority)
         out.append(best)
     return out
-
-
-def excerpt_cost(items: list[Excerpt]) -> int:
-    """一条摘录的本地费用：时间 + 说话者标记 + 正文。"""
-    return size(local_time(items[0].at_utc)) + size(items[0].speaker) + size(items[0].text) if items else 0
 
 
 def excerpt_block_cost(items: list[Excerpt]) -> int:
@@ -173,49 +169,26 @@ def compact(digest: list[Excerpt], moved: list[Turn], latest_seq: int,
 
     去重按 (speaker, norm(text)) 保留最新；移除早于最新成功轮 32 轮及以上的摘录。
     """
+    # 最新移出轮之前的 32 轮内选摘录。大窗口可能保留上百轮，不能拿尚未移出的轮次计算过期。
     floor_seq = latest_seq - EXCERPT_EXPIRE_TURNS
     pool: dict[tuple[str, str], Excerpt] = {}
-    for e in digest:
-        if e.seq < floor_seq:
+    recent_user = None
+    for e in [*digest, *(e for t in moved if t.seq > floor_seq for e in _best_per_turn(t))]:
+        if e.seq <= floor_seq:
             continue
         key = (e.speaker, _norm_excerpt(e.text))
         if key not in pool or e.seq >= pool[key].seq:
             pool[key] = e
+        if e.speaker == "用户" and (not recent_user or e.seq > recent_user.seq):
+            recent_user = e
 
-    new_candidates: list[Excerpt] = []
-    for turn in moved:
-        for e in _best_per_turn(turn):
-            if e.seq < floor_seq:
-                continue
-            new_candidates.append(e)
-
-    # 优先取最近的一句用户话。
-    recent_user = [e for e in new_candidates if e.speaker == "用户"]
-    ordered = sorted(
-        new_candidates,
-        key=lambda e: (e.priority, e.seq),
-        reverse=True,
-    )
     chosen: list[Excerpt] = []
-    used = 0
-    if recent_user:
-        picked = max(recent_user, key=lambda e: e.seq)
-        cost = excerpt_cost([picked])
-        if cost <= DIGEST_LIMIT:
-            chosen.append(picked)
-            used += cost
-    for e in ordered:
-        if len(chosen) >= 5:
-            break
-        if any((x.speaker, _norm_excerpt(x.text)) == (e.speaker, _norm_excerpt(e.text)) for x in chosen):
-            continue
-        c = excerpt_cost([e])
-        if used + (c if not chosen else c) > DIGEST_LIMIT:
-            continue
-        chosen.append(e)
-        used += c
-    chosen.sort(key=lambda e: (e.at_utc, e.seq))
-    return chosen[:5]
+    for e in sorted(pool.values(), key=lambda e: (e is recent_user, e.priority, e.seq), reverse=True):
+        if excerpt_block_cost(chosen + [e]) <= DIGEST_LIMIT:
+            chosen.append(e)
+            if len(chosen) == 5:
+                break
+    return sorted(chosen, key=lambda e: e.seq)
 
 
 def select_excerpt_subset(items: list[Excerpt], available: int,
@@ -245,10 +218,8 @@ def rotation_reason(ctx: Context, now_mono: float, h: int) -> tuple[bool, str, i
         return True, "first", 0
     if ctx.last_success_mono > 0 and now_mono - ctx.last_success_mono >= ROTATE_AFTER_SECONDS:
         return True, "idle_6h", 1
-    if len(ctx.turns) >= MAX_TURNS:
-        return True, "turns_16", 4
     if sum(pair(t) for t in ctx.turns) > h:
-        return True, "budget", 4
+        return True, "budget", len(ctx.turns)
     return False, "", 0
 
 
@@ -304,6 +275,7 @@ def prepare(ctx: Context, question: str, system: str, cfg: dict[str, Any],
     if base > b:
         raise ContextError("INPUT_TOO_LONG", "这条消息太长，请分段发送")
 
+    candidates = [item for item in candidates if memory_bytes([item]) <= MEMORY_LIMIT]
     r = b - base
     last_pair = pair(ctx.turns[-1]) if ctx.turns else 0
     p = last_pair if last_pair <= r else 0
@@ -318,7 +290,7 @@ def prepare(ctx: Context, question: str, system: str, cfg: dict[str, Any],
     if need_new:
         cap = max(p, h * 3 // 5)
         kept, moved = split_suffix(ctx.turns, cap, round_cap)
-        digest = compact(ctx.digest, moved, ctx.next_seq - 1, now_utc)
+        digest = compact(ctx.digest, moved, moved[-1].seq, now_utc) if moved else list(ctx.digest)
         next_segment = ctx.segment_no + 1
     else:
         kept, digest = list(ctx.turns), list(ctx.digest)
@@ -331,9 +303,8 @@ def prepare(ctx: Context, question: str, system: str, cfg: dict[str, Any],
     # 记忆段自身 <= 768 字节，且整份请求 <= B；允许使用摘要与原文未用完的空间。
     memory_sel: list[dict] = []
     for cand in candidates:
-        # 连同标题和说明超过 768 字节的单条记录不参与（§2.3）。
-        if memory_bytes([cand]) > MEMORY_LIMIT:
-            continue
+        if len(memory_sel) >= 3:
+            break
         trial = memory_sel + [cand]
         if memory_bytes(trial) > MEMORY_LIMIT:
             continue
@@ -341,6 +312,8 @@ def prepare(ctx: Context, question: str, system: str, cfg: dict[str, Any],
             memory_sel = trial
 
     messages = assemble(kept, digest_sel, memory_sel)
+    if forced:
+        messages = assemble([], [], [])
     # 最终复核：依次去掉末位长期、最低优先级摘录并重算。
     while cost(messages) > b:
         if memory_sel:

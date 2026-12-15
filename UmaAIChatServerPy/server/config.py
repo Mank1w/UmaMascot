@@ -39,7 +39,7 @@ DEFAULTS: dict[str, Any] = {
         "emotion_fallback": False,
     },
     "memory": {
-        "context_window": 8192,
+        "context_window": 65536,
         "reply_reserve": 768,
         "safety_margin": 512,
         "enabled": True,
@@ -233,6 +233,7 @@ class ConfigStore:
         预算三项不通过设置页修改，只能由部署者编辑 server.toml。
         """
         with self.lock:
+            before = self.data["memory"].copy()
             applied: dict[str, bool] = {}
             for key in MEMORY_BOOL_KEYS:
                 if key in payload:
@@ -241,7 +242,11 @@ class ConfigStore:
                         self.data["memory"][key] = value
                         applied[key] = value
             if applied:
-                self.save()
+                try:
+                    self.save()
+                except (OSError, ValueError, tomlkit.exceptions.TOMLKitError):
+                    self.data["memory"] = before
+                    return {}
             return applied
 
     def update_performance(self, payload: dict[str, Any]) -> dict[str, Any]:

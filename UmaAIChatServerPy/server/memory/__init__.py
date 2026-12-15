@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from typing import Any
@@ -34,6 +35,7 @@ class MemoryService:
         self.revision = 0
         self.ctx = Context()
         self.pending_user = 0
+        self.pending = None
         legacy = self.store.persona().get("memory", "")
         path = db_path or default_db_path()
         self.db = MemoryStore(path, legacy_memory=legacy, config=self.store)
@@ -56,7 +58,7 @@ class MemoryService:
         """同角色别名同步无操作；角色实际变化才增加 epoch 并清空短期状态。"""
         key = self._resolve(name)
         with self.lock:
-            if key == self.role_key:
+            if key == "*" or key == self.role_key:
                 return False
             self.role_key = key
             self.role = (name or "").strip()
@@ -67,7 +69,12 @@ class MemoryService:
 
     def _reset_locked(self) -> None:
         self.ctx = Context(role=self.role_key, epoch=self.epoch)
-        self.pending_user = 0
+        self._discard_pending()
+
+    def _discard_pending(self):
+        self.extractor.discard()
+        if self.pending is not None:
+            self.pending.clear()
 
     def invalidate(self, *, reason: str = "") -> None:
         """删除 / 关闭记忆 / 改变提取权限 / 换 LLM / 感知变更时增加 revision。
@@ -76,6 +83,7 @@ class MemoryService:
         """
         with self.lock:
             self.revision += 1
+            self._discard_pending()
         self.extractor.wake_event.set()
 
     def clear(self, *, hard: bool = True) -> None:
@@ -103,7 +111,8 @@ class MemoryService:
                 return
             if is_sensitive(text):
                 return
-        self.extractor.offer_chat(role, epoch, revision, turn_seq, text, at_utc)
+            if revision == self.revision and role and self.db.available:
+                self.extractor.offer_chat(role, epoch, revision, turn_seq, text, at_utc)
 
     def offer_screen(self, role: str, epoch: int, revision: int,
                      shot: dict, at_utc: int) -> bool:
@@ -115,7 +124,7 @@ class MemoryService:
                 return False
             if not self.store.perception().get("enabled") or self.llm.system_prompt:
                 return False
-        return self.extractor.offer_screen(role, epoch, revision, shot, at_utc)
+            return bool(role and self.db.available and self.extractor.offer_screen(role, epoch, revision, shot, at_utc))
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> None:
@@ -160,7 +169,7 @@ class MemoryService:
         return assemble, memory_bytes
 
     def prepare(self, question: str, *, proactive: bool = False,
-                system_override: str | None = None,
+                system_override: str | None = None, forced: bool = False,
                 now_mono: float | None = None, now_utc: int | None = None) -> Plan:
         """主请求前调用：检索 + 预算 + 切分，返回计划。失败抛 ContextError。"""
         cfg = self.store.memory()
@@ -168,23 +177,19 @@ class MemoryService:
             role = self.role_key
             epoch = self.epoch
             revision = self.revision
-            ctx = self.ctx
-            # 每个用户任务入队时原子确定角色与 epoch；执行前复核（由调用方完成）。
-            self.pending_user += 1
+            # 主动搭话只读允许的长期条目，绝不携带用户问答与摘录。
+            ctx = Context(role=role, epoch=epoch) if proactive else self.ctx
 
         candidates: list[dict] = []
-        if cfg["enabled"] and not system_override and not self.llm.system_prompt:
-            if proactive:
-                # 主动搭话：只用本次屏幕摘要查询，只选手动 / 旧配置 / 对话记录，至多 1 条。
-                rows = self.db.candidates(role) if role else self.db.candidates(GLOBAL_SCOPE)
+        if cfg["enabled"] and not forced and not system_override and not self.llm.system_prompt:
+            try:
+                rows = self.db.candidates(role or GLOBAL_SCOPE)
+            except (sqlite3.Error, OSError):
+                rows = []
+            if proactive or not (cfg["auto_screen"] and self.store.perception().get("enabled")):
                 rows = [r for r in rows if r["source"] != "screen"]
-                candidates = retrieve.select(rows, question, role, limit=1, screen_limit=0)
-            else:
-                rows = self.db.candidates(role) if role else self.db.candidates(GLOBAL_SCOPE)
-                # 屏幕记录在关闭感知或关闭屏幕提取后暂停召回。
-                if not (cfg["auto_screen"] and self.store.perception().get("enabled")):
-                    rows = [r for r in rows if r["source"] != "screen"]
-                candidates = retrieve.select(rows, question, role, limit=3, screen_limit=1)
+            rows = [r for r in rows if context.size("\n\n" + retrieve.memory_block([r])) <= context.MEMORY_LIMIT]
+            candidates = retrieve.select(rows, question, role, limit=1 if proactive else 99)
 
         if system_override:
             system = system_override
@@ -207,17 +212,10 @@ class MemoryService:
 
             assemble = assemble_plain
 
-        try:
-            plan = context.prepare(
-                ctx, question, system, cfg, candidates, assemble, memory_bytes,
-                now_mono=now_mono, now_utc=now_utc, revision=revision,
-            )
-        except Exception:
-            with self.lock:
-                self.pending_user -= 1
-            raise
-        plan.epoch = epoch
-        return plan
+        return context.prepare(
+            ctx, self.prompts.user_message(question), system, cfg, candidates, assemble, memory_bytes,
+            now_mono=now_mono, now_utc=now_utc, revision=revision, forced=forced,
+        )
 
     def release_pending(self) -> None:
         with self.lock:
@@ -231,6 +229,8 @@ class MemoryService:
         at_utc = int(time.time()) if at_utc is None else at_utc
         now_mono = time.monotonic() if now_mono is None else now_mono
         with self.lock:
+            if plan.epoch != self.epoch or plan.revision != self.revision:
+                return None
             if epoch is not None and epoch != self.epoch:
                 return None
             if revision is not None and revision != self.revision:
@@ -241,7 +241,7 @@ class MemoryService:
                               and not is_sensitive(user_text))
             snap = (self.role_key, self.epoch, self.revision)
         if should_extract:
-            self.extractor.offer_chat(*snap, turn.seq, user_text, at_utc)
+            self.offer_chat(*snap, turn.seq, user_text, at_utc)
         return turn
 
     # ------------------------------------------------------------ 管理 API
@@ -252,11 +252,15 @@ class MemoryService:
         if not self.db.available:
             return {"ok": False, "code": "STORE_UNAVAILABLE",
                     "message": "记忆库暂不可用", "count": 0, "limit": 99, "items": []}
-        items = self.db.list_all()
+        try:
+            items = self.db.list_all()
+        except (sqlite3.Error, OSError):
+            return _business_error({"code": "STORE_UNAVAILABLE"})
         return {
             "ok": True,
             "chara": role,
-            "settings": {k: bool(cfg[k]) for k in ("enabled", "auto_chat", "auto_screen")},
+            "settings": {**{k: bool(cfg[k]) for k in ("enabled", "auto_chat", "auto_screen")},
+                         "warning": self.store.memory_warning},
             "perception_enabled": bool(self.store.perception().get("enabled")),
             "count": len(items),
             "limit": 99,
@@ -280,14 +284,17 @@ class MemoryService:
         result = self.db.add_manual(target, text, ttl_days)
         if not result.get("ok"):
             return _business_error(result)
-        self.invalidate(reason="add")
         return {"ok": True, "result": result["result"], "item": result.get("item")}
 
     def delete_item(self, mid: str) -> dict[str, Any]:
-        if not self.db.delete(mid):
-            return {"ok": True, "deleted": False}
-        self.invalidate(reason="delete")
-        return {"ok": True, "deleted": True}
+        with self.lock:
+            try:
+                deleted = self.db.delete(mid)
+            except (sqlite3.Error, OSError):
+                return _business_error({"code": "STORE_UNAVAILABLE"})
+            if deleted:
+                self.invalidate(reason="delete")
+            return {"ok": True, "deleted": deleted}
 
 
 def _business_error(result: dict) -> dict[str, Any]:

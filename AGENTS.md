@@ -146,7 +146,7 @@
 | 设置页滚轮        | `SettingsScrollSensitivity=120`（内容约 3500px、可视约 620px）；三处 `ScrollRect` 容器均由 `PetTheme.ScrollHitArea` 补透明射线面，空白区域也能滚轮与拖拽；详见 §19 |
 | 查看器形态与缩放 | `ViewerReferenceWidth/Height=1280/800` 为固定窗口尺寸与 UI 参考分辨率；`ViewerFullscreen` 切换全屏；`PetWindowStyle` 移除 `WS_THICKFRAME/WS_MAXIMIZEBOX`：查看器固定窗口禁止拖边缩放，桌宠透明窗口必须保持无边框（2026-12-08 白框回归后修订，任何形态都不得再恢复该位）；`PetUI.ApplyScale` 设 `CanvasScaler.scaleFactor`，桌宠模式不缩放 |
 | 人设输入框        | 嵌套 `ScrollRect` 挂在 `InputField` 祖先上（滚轮事件从 `pointerEnter` 向上找 `IScrollHandler`），右侧原生 `Scrollbar` 拖动，`PetTextScrollArea` 维护内容高度并在边界转发滚轮 |
-| 查看器设置子页面      | 入口条仅「切换模型 / 设置 / 返回桌宠」；设置页容纳「她的设定」「动作与表情」、记忆系统/自定义模型预留项与自定义 LLM、禁止读取的应用、屏幕感知与隐私；`ViewerEntryNames` 两项 |
+| 查看器设置子页面      | 入口条仅「切换模型 / 设置 / 返回桌宠」；设置页容纳「她的设定」「动作与表情」、记忆系统、预留的自定义模型与自定义 LLM、禁止读取的应用、屏幕感知与隐私；`ViewerEntryNames` 两项 |
 | 右键菜单版式        | 220×384；1px 细圆角青绿边框（`RoundedSmall`）、文字左对齐（内边距 58px）、「关闭」前 1px 分隔线；七行顺序：查看器 / 桌宠 → 切换模型 → 散步模式 → 屏幕感知 → 开机启动 → 最小化 → 分隔线 → 关闭；`MenuRowY(i)` 步长 52、行高 48；`PetUI.MenuHeight` 取 `max(MenuOverlayHeight, 384)` 兼容旧配置；开机启动 / 最小化两行仅桌宠模式显示 |
 | 菜单开关图标        | 「散步模式」「屏幕感知」「开机启动」左侧 26×26 虹之蹄铁：开＝彩色不透明，关＝淡出 alpha 0.20；菜单文案不带 `: 开 / 关`；`PetTheme.MenuToggleIcon` 有 Sprite → Texture2D → 圆点占位三级回退 |
 | 散步模式开关        | 右键菜单第三项；`PetUI.ToggleWander` 持久化 `WanderEnabled` 并经 `OnToggleWander` 通知 `PetRuntime.SetWanderEnabled`；关闭立即 `StopWanderLoop()` 中止协程、恢复 idle / 正面 / root motion，默认开 |
@@ -293,7 +293,7 @@
 
 ## 7. 后续开发需求（Backlog）
 
-目标是将项目开发为完整产品。§7.1 第一阶段、§7.2 与 §7.5 已实现（实现说明见 `UmaViewer_docs\`）；§7.3、§7.4 仍为需求边界。
+目标是将项目开发为完整产品。§7.1 第一阶段、§7.2、§7.3 与 §7.5 已实现（实现说明见 `UmaViewer_docs\`）；§7.4 部分功能待实现。
 
 ### 7.1 真正的桌面宠物（第一阶段已实现，2026-12-04）
 
@@ -322,12 +322,10 @@
 
 ### 7.3 记忆系统
 
-- 技术方案（2026-12-15，已设计，未实施）：[7.3 记忆系统技术方案](UmaAIChat/UmaViewer_docs/7_3_memory_strategy.md)。客户端只显示一条连续消息流，不提供新建会话入口。服务端按上下文预算、完整轮数或空闲时间自动轮换，携带最近问答和限长摘录，轮换不清理聊天框。
-- 长期记忆按全库少于 100 条设计，采用本机 SQLite、中文相邻双字与主题词检索。方案含两条写入路径、权限与删除、旧文本导入、接口、Unity 设置页和验收用例。
-- 以 RAG 等方式实现长期记忆。
-- 两条写入路径：**用户主动添加**；**模型定时从对话/屏幕内容中提取**。
-- 需覆盖：存储与索引、检索后注入提示词、去重与过期、可查看可删除。
-- 当前状态：提示词侧已留 `[persona].memory` 文本槽位并由 `PromptBuilder` 注入，存取与检索未实现。
+- 已实施（2026-12-15）。[7.3 记忆系统技术方案](UmaAIChat/UmaViewer_docs/7_3_memory_strategy.md) 含接口、轮换算法和验收。默认 `[memory].context_window=65536`，输入按 UTF-8 字节保守估算。取消 16 轮硬限制，按预算或空闲 6 小时自动轮换，用户无新建会话入口。
+- 客户端 `PetChatHistory` 逐条保存本机展示记录，发布版为 `%LOCALAPPDATA%\UmaAIChat\chat-history.jsonl` 明文，编辑器文件名加 `-dev`。重启恢复消息顺序和用量，默认显示末尾。历史仅供显示，不重发给模型。服务端短期状态驻内存。
+- 长期记忆存放在同目录的 `memory.sqlite3`，全库最多 99 条，按当前角色和通用项检索。设置页支持添加、查看和确认删除。对话及屏幕两条定时提取通路默认关闭。屏幕提取仅传标准活动词。主动搭话不带聊天原文。
+- 验证命令见方案 §9，Unity 探针及构建日志 `UmaViewer_docs/verification/history_{probe,build,server_build}.log`。PyInstaller 需保持 conda 版 sqlite3.dll 覆盖。
 
 ### 7.4 语音、自定义人设、自定义模型
 

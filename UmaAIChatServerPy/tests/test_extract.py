@@ -1,8 +1,11 @@
 """定时提取与主链路：L05-L08、L10、S07。"""
 from __future__ import annotations
 
+import json
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from server.memory.extract import (chat_acceptable, chat_sentences, parse_chat_response,
                                    parse_screen_response, screen_standardize)
@@ -33,7 +36,10 @@ class ParseTests(unittest.TestCase):
         self.assertFalse(chat_acceptable("别忘了帮我记一下"))
         self.assertFalse(chat_acceptable("密码是 1234567"))
         self.assertEqual(chat_sentences("第一句。第二句！第三句？第4句"),
-                         ["第一句", "第二句", "第三句", "第4句"][-3:])
+                         ["第二句", "第三句？", "第4句"])
+        self.assertFalse(chat_acceptable(chat_sentences("我喜欢喝什么？")[0]))
+        self.assertFalse(chat_sentences("这件事不要记。我最喜欢喝红茶。"))
+        self.assertFalse(chat_sentences("长" * 161))
 
     def test_l07_screen_standardize(self):
         shot = {"status": "ok", "process": "Unity.exe", "title": "MyGame - Unity Editor",
@@ -41,11 +47,54 @@ class ParseTests(unittest.TestCase):
         out = screen_standardize(shot, [])
         self.assertEqual(out["fingerprint"], "fp1")
         self.assertIn("game_dev", out["allowed"])
+        self.assertNotIn("调试日志", out["hints"])
+        self.assertIn("调试", out["hints"])
+        self.assertNotIn("调试", screen_standardize(dict(shot, use_ocr=True), [])["hints"])
         self.assertEqual(screen_standardize({"status": "blocked", "process": "QQ.exe"}, []), None)
         self.assertEqual(screen_standardize(shot, ["Unity.exe"]), None)
 
 
 class MemoryServiceTests(unittest.TestCase):
+    def test_scheduled_extraction_and_version_guard(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, _, _, _, llm, mem = make_stack(Path(d))
+            llm.set_current_chara("特别周")
+            cfg.update_memory({"auto_chat": True, "auto_screen": True})
+            cfg.update_perception({"enabled": True})
+            ex = mem.extractor
+            now = int(time.time())
+            for i in range(8):
+                mem.offer_chat(mem.role_key, mem.epoch, mem.revision, i, f"我最爱喝奶茶{i}", now)
+
+            def choose_chat(system, payload):
+                sample = json.loads(payload)[-1]
+                return 200, json.dumps({"items": [sample["id"]]}), {"total_tokens": 95}
+
+            ex._post = choose_chat
+            ex.last_chat_call = -100
+            ex._tick()
+            self.assertEqual(mem.list_items()["items"][0]["text"], "我最爱喝奶茶7")
+            self.assertFalse(ex.chat_queue)
+            self.assertEqual(llm.extraction_tokens, 95)
+
+            def choose_screen(system, payload):
+                self.assertNotIn("工程名称", payload)
+                self.assertNotIn("project1", payload)
+                sample = json.loads(payload)[0]
+                return 200, json.dumps({"items": [{"id": sample["id"], "activity": "game_dev"}]}), {}
+
+            shot = dict(process="Unity.exe", title="project1", lines=["工程名称 编译"],
+                        status="ok", fingerprint="demo")
+            self.assertTrue(mem.offer_screen(mem.role_key, mem.epoch, mem.revision, shot, now))
+            ex.screen_queue[0].queued_mono -= 610
+            ex.last_screen_call = -100
+            ex._post = choose_screen
+            ex._tick()
+            self.assertIn("用户近期在做游戏开发", [r["text"] for r in mem.list_items()["items"]])
+            self.assertTrue(mem.offer_screen(mem.role_key, mem.epoch, mem.revision, shot, now))
+            mem.invalidate(reason="perception")
+            self.assertFalse(ex.screen_queue)
+
     def test_s07_same_alias_no_reset_and_switch(self):
         d = tempdir()
         store, cat, lib, prompts, llm, mem = make_stack(d)

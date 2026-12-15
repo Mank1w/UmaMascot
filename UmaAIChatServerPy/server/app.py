@@ -26,6 +26,8 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
                catalog: PerformanceCatalog, prompts: PromptBuilder,
                memory: MemoryService | None = None) -> FastAPI:
     mem = memory
+    if mem is not None:
+        mem.pending = pending
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -77,9 +79,13 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
     @app.post("/v1/chat")
     async def chat(request: Request, prompt: str = Form(""), emotion: str = Form(""),
                    language: str = Form("0"), chara: str = Form("")):
-        llm.set_current_chara(chara)
         task = Task(prompt=prompt, emotion=emotion or "思考,打招呼,一般对话,鼓励",
                     target_lang=_int(language), chara_name=chara)
+
+        if mem is not None:
+            with mem.lock:
+                llm.set_current_chara(chara)
+                task.epoch, task.revision = mem.epoch, mem.revision
 
         async def watch_disconnect() -> None:
             try:
@@ -143,7 +149,7 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
         if mem is not None and applied:
             # 黑名单变化或关闭感知：增加 revision，丢弃待提取样本与待播报。
             mem.invalidate(reason="perception")
-            if "enabled" in applied and not applied["enabled"]:
+            if "blacklist" in applied or ("enabled" in applied and not applied["enabled"]):
                 loop.reset_stability()
                 pending.clear()
         return {"ok": True, "applied": applied, "status": loop.status()}
@@ -245,7 +251,7 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
         ttl = payload.get("ttl_days", 0)
         if not isinstance(scope, str) or not isinstance(text, str):
             return {"ok": False, "code": "INVALID_INPUT", "message": "输入无效，请检查内容"}
-        if isinstance(ttl, bool) or ttl not in (0, 7, 30, 90):
+        if type(ttl) is not int or ttl not in (0, 7, 30, 90):
             return {"ok": False, "code": "INVALID_INPUT", "message": "期限必须是 0 / 7 / 30 / 90"}
         result = mem.add_item(scope, text, ttl)
         if not result.get("ok"):
@@ -265,14 +271,16 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
     def config_memory(payload: dict[str, Any] = Body(default_factory=dict)):
         allowed = {"enabled", "auto_chat", "auto_screen"}
         clean = {k: payload[k] for k in allowed if k in payload and isinstance(payload[k], bool)}
-        if not clean:
+        if not clean or len(clean) != len(payload):
             return {"ok": False, "code": "INVALID_INPUT", "message": "没有可更新的开关"}
-        applied = store.update_memory(clean)
-        if not applied:
-            return {"ok": False, "code": "CONFIG_WRITE_FAILED", "message": "配置写入失败"}
-        if mem is not None:
-            # 开关变化（关闭记忆 / 改变提取权限）增加 revision，丢弃待提取样本。
-            mem.invalidate(reason="config_memory")
+        if mem is None:
+            return {"ok": False, "code": "STORE_UNAVAILABLE", "message": "记忆库暂不可用"}
+        with mem.lock:
+            before = store.memory()
+            if not store.update_memory(clean):
+                return {"ok": False, "code": "CONFIG_WRITE_FAILED", "message": "配置写入失败"}
+            if any(before[k] != v for k, v in clean.items()):
+                mem.invalidate(reason="config_memory")
         return {"ok": True, "settings": {k: bool(store.memory()[k]) for k in allowed}}
 
     @app.post("/v1/shutdown")

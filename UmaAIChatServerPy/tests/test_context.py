@@ -38,23 +38,28 @@ def assembler(question, system=""):
 
 
 class RotationTests(unittest.TestCase):
-    def test_s01_sixteen_turn_rotation(self):
-        """前 16 问同会话；第 17 问带 4 轮旧原文，新问只出现一次，提交后 5 轮。"""
-        ctx = Context(role="特别周", epoch=1, segment_no=16, next_seq=17,
-                      last_success_mono=100.0)
-        for i in range(1, 17):
-            ctx.turns.append(Turn(i, "问%d" % i, "答%d" % i, 1700000000 + i))
-        asm, mb, _ = assembler("第17问", system="x" * 2800)
-        plan = C.prepare(ctx, "第17问", "x" * 2800, CFG, [], asm, mb,
-                         now_mono=100.0, now_utc=1700000200)
-        self.assertEqual(plan.reason, "turns_16")
-        self.assertEqual([t.seq for t in plan.kept], [13, 14, 15, 16])
-        self.assertEqual(plan.segment_no, 17)
-        self.assertEqual(sum(1 for m in plan.messages if m["content"] == "第17问"), 1)
-        self.assertTrue(all(t.seq < 13 for t in plan.digest))
-        C.commit(ctx, plan, "问17", "答17", 1700000300, 101.0)
-        self.assertEqual(len(ctx.turns), 5)
-        self.assertEqual([t.seq for t in ctx.turns], [13, 14, 15, 16, 17])
+    def test_s01_many_short_turns_do_not_force_rotation(self):
+        ctx = Context(role="特别周", epoch=1)
+        cfg = dict(CFG, context_window=65536)
+        for i in range(1, 201):
+            q = f"问{i}"
+            asm, mb, _ = assembler(q, "人设")
+            plan = C.prepare(ctx, q, "人设", cfg, [], asm, mb, now_mono=100 + i)
+            self.assertEqual(plan.segment_no, 1)
+            self.assertEqual(len(plan.kept), i - 1)
+            self.assertEqual(plan.messages[-1]["content"], q)
+            C.commit(ctx, plan, q, f"答{i}", 1700000000 + i, 100 + i)
+
+    def test_large_rotation_keeps_recent_suffix_and_older_summary(self):
+        ctx = Context(role="x", epoch=1, segment_no=1, next_seq=101,
+                      turns=[Turn(i, "q" * 50, "a" * 26, i) for i in range(1,101)])
+        asm, mb, _ = assembler("q", "s")
+        plan = C.prepare(ctx, "q", "s", CFG, [], asm, mb)
+        self.assertEqual(plan.reason, "budget")
+        self.assertEqual([t.seq for t in plan.kept], list(range(61,101)))
+        self.assertEqual(plan.digest[-1].seq, 60)
+        self.assertLessEqual(C.excerpt_block_cost(plan.digest), C.DIGEST_LIMIT)
+        self.assertLessEqual(C.cost(plan.messages), B)
 
     def test_s02_budget_boundary(self):
         """sum(pair) 等于 H 不轮换，超过 H 轮换；请求始终 <= B。"""
