@@ -1,0 +1,176 @@
+{
+    "StartInPetMode": true,
+    "CharaId": 1001,
+    "CharacterName": "特别周",
+    "PetWindowWidth": 160,
+    "PetWindowHeight": 200,
+    "PetExpandedSide": "Right",
+    "PetExpandedWidth": 900,
+    "PetExpandedHeight": 620,
+    "PetOverlayGap": 16,
+    "PetOverlayMarginX": 24,
+    "PetOverlayMarginY": 24,
+    "MenuOverlayWidth": 220,
+    "MenuOverlayHeight": 384,
+    "BubbleOverlayWidth": 560,
+    "BubbleOverlayHeight": 150,
+    "ChatOverlayWidth": 620,
+    "ChatOverlayHeight": 560,
+    "ViewerWindowWidth": 1280,
+    "ViewerWindowHeight": 800,
+    "ViewerReferenceWidth": 1280,
+    "ViewerReferenceHeight": 800,
+    "ViewerFullscreen": false,
+    "WindowX": 1995,
+    "WindowY": 547,
+    "Topmost": true,
+    "TransparentMode": "Alpha",
+    "DragInvertY": false,
+    "BubbleDelaySeconds": 2.5,
+    "BubbleMinSeconds": 5.0,
+    "BubbleMaxSeconds": 15.0,
+    "BubbleIntervalMin": 45.0,
+    "BubbleIntervalMax": 90.0,
+    "CameraMiniY": 0.55,
+    "CameraMiniZ": 1.7,
+    "CameraNormalY": 0.7,
+    "CameraNormalZ": 2.6,
+    "ViewerCameraX": 0.6,
+    "CameraFov": 40.0,
+    "ViewerZoomMin": 1.8,
+    "ViewerZoomMax": 3.4,
+    "ViewerZoomSpeed": 0.22,
+    "CharaScrollSensitivity": 54.0,
+    "SettingsScrollSensitivity": 120.0,
+    "ViewerFaceY": 1.15,
+    "ViewerYawSpeed": 6.0,
+    "ViewerYawInvert": false,
+    "ClickActionSeconds": 4.5,
+    "ClickActionKeywords": [
+        "hello",
+        "clap",
+        "happy",
+        "laugh",
+        "good"
+    ],
+    "CurrentCostumeId": "00",
+    "CharaCostumes": [
+        {
+            "Id": 1101,
+            "CostumeId": "90",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1008,
+            "CostumeId": "00",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1141,
+            "CostumeId": "90",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1133,
+            "CostumeId": "90",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1001,
+            "CostumeId": "00",
+            "MiniCostumeId": "00"
+        },
+        {
+            "Id": 1153,
+            "CostumeId": "01",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1148,
+            "CostumeId": "00",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1146,
+            "CostumeId": "00",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1079,
+            "CostumeId": "00",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1097,
+            "CostumeId": "00",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1138,
+            "CostumeId": "00",
+            "MiniCostumeId": ""
+        },
+        {
+            "Id": 1142,
+            "CostumeId": "00",
+            "MiniCostumeId": ""
+        }
+    ],
+    "ChatEndpoint": "http://127.0.0.1:32679/v1/chat",
+    "EnableRemoteChat": true,
+    "ChatTimeoutSeconds": 75.0,
+    "ChatEmotionCsv": "思考,打招呼,一般对话,鼓励",
+    "PerformanceActionSeconds": 4.0,
+    "PerformanceFaceSeconds": 8.0,
+    "WanderEnabled": true,
+    "WanderMoveWindow": true,
+    "WanderIntervalMin": 20.0,
+    "WanderIntervalMax": 45.0,
+    "WanderRunChance": 0.35,
+    "WanderWalkSpeed": 55.0,
+    "WanderRunSpeed": 130.0,
+    "WanderMaxDistance": 360.0,
+    "WanderScreenMargin": 24,
+    "WanderSideYaw": 90.0,
+    "WanderYawInvert": false,
+    "WanderWalkAssets": [
+        "3d/motion/event/body/type00/anm_eve_type00_walk01_loop",
+        "3d/motion/event/body/type00/anm_eve_type00_walk02_loop",
+        "3d/motion/event/body/type00/anm_eve_type00_walk03_loop"
+    ],
+    "WanderWalkMiniAssets": [
+        "3d/motion/mini/event/body/type00/anm_min_eve_type00_walk01_loop",
+        "3d/motion/mini/event/body/type00/anm_min_eve_type00_walk02_loop",
+        "3d/motion/mini/event/body/type00/anm_min_eve_type00_walk01_loop"
+    ],
+    "WanderRunAssets": [
+        "3d/motion/event/body/type00/anm_eve_type00_run01_loop",
+        "3d/motion/event/body/type00/anm_eve_type00_run02_loop"
+    ],
+    "WanderRunMiniAssets": [
+        "3d/motion/mini/event/body/type00/anm_min_eve_type00_run00_loop",
+        "3d/motion/mini/event/body/type00/anm_min_eve_type00_run02_loop"
+    ],
+    "PerceptionEnabled": false,
+    "AutoStartEnabled": false,
+    "ServerExecutable": "E:/Software/Anaconda3/envs/backend/python.exe",
+    "ServerArgs": "D:/UmaAIChat/UmaAIChatServerPy/server/main.py --config D:/UmaAIChat/UmaAIChatServerPy/server.toml",
+    "ServerWorkDir": "D:/UmaAIChat/UmaAIChatServerPy",
+    "ProactiveLines": [
+        "今天也一起加油吧！",
+        "训练辛苦了，要不要休息一下？",
+        "咦，你在看什么呢？",
+        "我一直在这里陪着你哦。",
+        "外面天气好像不错呢。"
+    ],
+    "StubReplies": [
+        "（界面演示）收到啦，等接上模型就能好好回你～",
+        "（界面演示）这句话我先记下了。",
+        "（界面演示）嗯嗯，我在听！",
+        "（界面演示）对话接口已经预留好啦。"
+    ],
+    "ViewerEntryNames": [
+        "切换模型",
+        "设置"
+    ]
+}
