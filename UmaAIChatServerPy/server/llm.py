@@ -1,7 +1,7 @@
-"""三套 OpenAI 兼容客户端、串行 FIFO 队列与 token 栈上下文。
+"""三套 OpenAI 兼容客户端与串行 FIFO 队列。
 
-行为对齐 Go 版 /API/OpenAI：单队列串行、情绪与翻译并行、超出 max_token 时成对裁剪。
-差异：请求失败返回结构化错误，不再挂起等待。
+记忆系统接入后：短期上下文 / 轮换由 MemoryService 负责；本模块负责串行执行用户任务，
+主请求带 max_tokens=reply_reserve，按 §2.5 分类错误，成功才提交计划。
 """
 from __future__ import annotations
 
@@ -17,14 +17,16 @@ import httpx
 from .catalog import PerformanceCatalog
 from .config import CLIENT_KEYS, ConfigStore
 from .prompt import PromptBuilder
+from .memory.context import ContextError
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are a helpful assistant. You can help me by answering my questions. "
     "You can also ask me questions."
 )
 TARGET_LANG = ("Chinese", "English")
-MAX_TOKEN = 8192
 DEFAULT_EMOTIONS = "思考,打招呼,一般对话,鼓励"
+
+CLIENT_DEADLINE = 70.0   # 用户任务从入队起的截止时间（默认客户端超时 75 秒）
 
 
 @dataclass
@@ -37,10 +39,15 @@ class Task:
     system_prompt: str | None = None
     callback: Callable[[dict], None] | None = None
     created: float = field(default_factory=time.time)
+    deadline: float = 0.0
+    cancel: threading.Event | None = None
+    epoch: int | None = None
+    revision: int | None = None
 
 
-def _error(message: str) -> dict:
-    return {"Message": "", "Emotion": "默认", "Translate": "", "Error": message}
+def _error(message: str, code: str = "UPSTREAM_FAILED") -> dict:
+    return {"Message": "", "Emotion": "默认", "Translate": "", "Error": message,
+            "Code": code}
 
 
 def _num(value: Any) -> int:
@@ -63,11 +70,12 @@ class LLMManager:
         self.store = store
         self.catalog = catalog
         self.prompts = prompts
+        self.memory = None  # 由 main 注入 MemoryService
         self.clients: dict[str, httpx.Client | None] = {}
         self.system_prompt: str | None = None  # /v1/setSystemPrompt 显式覆盖，非空时优先
-        self.current_chara_name = ""  # 最近一次客户端同步的角色名，供后台主动发言取用
-        self.token_stack: list[dict] = []
-        self.session_tokens = 0  # 本次服务端进程累计消耗，供客户端在每句回复下展示
+        self.current_chara_name = ""
+        self.session_tokens = 0  # 本次进程累计（含主对话、情绪、翻译、提取）
+        self.extraction_tokens = 0
         self.lock = threading.RLock()
         self.queue: queue.Queue[Task] = queue.Queue()
         self.request_timeout = 60.0
@@ -77,6 +85,10 @@ class LLMManager:
     def start(self) -> None:
         if not self.worker.is_alive():
             self.worker.start()
+
+    def add_extraction_usage(self, total: int) -> None:
+        with self.lock:
+            self.session_tokens += max(0, int(total))
 
     def rebuild_clients(self, changes: dict | None = None) -> None:
         with self.lock:
@@ -98,64 +110,132 @@ class LLMManager:
                 pass
 
     def set_system_prompt(self, prompt: str) -> None:
-        """兼容旧契约的空值表示恢复拼接提示词；非空则整段覆盖。"""
         self.system_prompt = prompt.strip() or None
 
     def clear_context(self) -> None:
-        with self.lock:
-            self.token_stack.clear()
+        if self.memory is not None:
+            self.memory.clear()
 
     def set_current_chara(self, name: str) -> bool:
-        """同步当前角色；角色变化时清空上下文，避免沿用上一位角色的对话史。"""
+        """同步当前角色；角色变化时由 MemoryService 增加 epoch 并清空上下文。"""
         value = (name or "").strip()
         if not value:
             return False
         with self.lock:
-            if value == self.current_chara_name:
-                return False
             self.current_chara_name = value
-            self.token_stack.clear()
+        if self.memory is not None:
+            return self.memory.sync_chara(value)
         return True
 
-    def submit(self, task: Task) -> dict:
+    # ------------------------------------------------------------ 提交 / 等待
+    def submit(self, task: Task, deadline: float = CLIENT_DEADLINE) -> dict:
         box: dict = {}
         done = threading.Event()
+        cancel = threading.Event()
 
         def cb(result: dict) -> None:
             box.update(result)
             done.set()
 
         task.callback = cb
+        task.deadline = time.monotonic() + deadline
+        task.cancel = cancel
         self.queue.put(task)
-        if not done.wait(timeout=self.request_timeout * 3 + 10):
-            return _error("LLM 请求超时")
-        return box or _error("LLM 未返回结果")
+        # 等待完成；超时或客户端断开由路由层设置 cancel。
+        while not done.wait(timeout=0.5):
+            if cancel.is_set():
+                break
+            if time.monotonic() > task.deadline + 5:
+                break
+        return box or _error("LLM 请求超时", "CANCELLED")
+
+    def cancel_task(self, task: Task) -> None:
+        if task.cancel is not None:
+            task.cancel.set()
 
     def _run(self) -> None:
         while True:
             task = self.queue.get()
             try:
                 result = self._handle(task)
-            except Exception as e:  # 单任务异常不得终止队列
-                result = _error("LLM 处理异常: " + str(e))
+            except ContextError as e:
+                result = _error(e.message, e.code)
+            except Exception as e:
+                result = _error("LLM 处理异常: " + type(e).__name__, "UPSTREAM_FAILED")
             if task.callback:
                 try:
                     task.callback(result)
                 except Exception:
                     pass
 
+    # ------------------------------------------------------------ 主处理
+    def _expired(self, task: Task) -> bool:
+        if task.cancel is not None and task.cancel.is_set():
+            return True
+        return bool(task.deadline and time.monotonic() > task.deadline)
+
     def _handle(self, task: Task) -> dict:
-        system = (task.system_prompt or self.system_prompt
-                  or self.prompts.system_prompt(task.chara_name, proactive=task.source == "proactive"))
-        with self.lock:
-            self._trim_tokens()
-            messages = [{"role": "system", "content": system}]
-            messages.extend({"role": e["role"], "content": e["content"]} for e in self.token_stack)
-            messages.append({"role": "user", "content": self.prompts.user_message(task.prompt)})
-        ok, raw, chat_usage = self.request_chat(messages)
+        proactive = task.source == "proactive"
+        mem = self.memory
+        if mem is None:
+            return _error("记忆服务未初始化", "UPSTREAM_FAILED")
+
+        # 捕获 epoch / revision；排队中的任务按执行时的最新记忆检索。
+        with mem.lock:
+            epoch, revision = mem.epoch, mem.revision
+        task.epoch, task.revision = epoch, revision
+
+        if self._expired(task):
+            return _error("请求已过期", "CANCELLED")
+
+        try:
+            plan = mem.prepare(
+                task.prompt, proactive=proactive,
+                system_override=task.system_prompt,
+                now_mono=time.monotonic(),
+            )
+        except Exception:
+            mem.release_pending()
+            raise
+
+        if self._expired(task):
+            mem.release_pending()
+            return _error("请求已过期", "CANCELLED")
+
+        messages = plan.messages
+        ok, raw, chat_usage = self.request_chat(messages, task=task)
         if not ok:
-            return _error(raw)
+            mem.release_pending()
+            code = getattr(self, "_last_code", "UPSTREAM_FAILED")
+            if code == "CONTEXT_LIMIT":
+                # 上游明确超限：仅用完整基础 system + 本次 user 重试一次。
+                simple = [{
+                    "role": "system",
+                    "content": self.prompts.system_prompt(self.current_chara_name,
+                                                          proactive=proactive),
+                }, {"role": "user", "content": task.prompt}]
+                if cost_of(simple) != cost_of(messages):
+                    ok2, raw2, usage2 = self.request_chat(simple, task=task, single=True)
+                    if ok2:
+                        chat_usage = usage2
+                        raw = raw2
+                        plan.kept = []  # 旧原文全部进入压缩，不带入
+                        ok = True
+                    else:
+                        return _error("请核对记忆配置中的上下文窗口设置", "CONTEXT_LIMIT")
+                else:
+                    return _error("请核对记忆配置中的上下文窗口设置", "CONTEXT_LIMIT")
+            if not ok:
+                return _error(raw, code)
+        if self._expired(task):
+            mem.release_pending()
+            return _error("请求已过期", "CANCELLED")
+
         message, action, face = self.prompts.parse_reply(raw)
+        if not message:
+            mem.release_pending()
+            return _error("回复为空", "EMPTY_REPLY")
+
         result = {"Message": message, "Emotion": action["name"] if action else "默认",
                   "Translate": "", "Action": "", "Face": "", "ActionAsset": "", "FaceAsset": ""}
         if action:
@@ -167,7 +247,7 @@ class LLMManager:
 
         need_fallback = (action is None and face is None
                          and bool(self.store.performance().get("emotion_fallback"))
-                         and task.source == "user")
+                         and not proactive)
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_emotion = pool.submit(self._emotion, task, message) if need_fallback else None
             f_translate = pool.submit(self._translate, task, message)
@@ -178,62 +258,74 @@ class LLMManager:
         if translate:
             result["Translate"] = translate
 
-        # 本轮消耗 = 主对话 + 情绪回退 + 翻译（客户端 language=0 时不产生翻译请求）；
-        # SessionTokens 为本进程累计值，客户端按 443K / 1.3M 这类紧凑格式显示。
+        # 本轮消耗 = 主对话 + 情绪回退 + 翻译；SessionTokens 为进程累计值。
         p_list = [_usage(u) for u in (chat_usage, emotion_usage, translate_usage)]
-        prompt_tokens = sum(x[0] for x in p_list)
-        completion_tokens = sum(x[1] for x in p_list)
         total_tokens = sum(x[2] for x in p_list)
         with self.lock:
             self.session_tokens += total_tokens
             session_tokens = self.session_tokens
-        result.update({"Tokens": total_tokens, "PromptTokens": prompt_tokens,
-                       "CompletionTokens": completion_tokens,
+        result.update({"Tokens": total_tokens,
+                       "PromptTokens": sum(x[0] for x in p_list),
+                       "CompletionTokens": sum(x[1] for x in p_list),
                        "SessionTokens": session_tokens})
 
-        if task.source == "user":
-            with self.lock:
-                self.token_stack.append({"role": "user", "content": task.prompt,
-                                        "token_use": _usage(chat_usage)[0]})
-                self.token_stack.append({"role": "assistant", "content": message,
-                                        "token_use": _usage(chat_usage)[1]})
+        # 正常回复才提交；revision 变化时正常显示，但跳过写回与提取。
+        revision_ok = mem.snapshot()["revision"] == revision
+        if not proactive and revision_ok:
+            mem.commit(plan, task.prompt, message, epoch=epoch, revision=revision)
+        mem.release_pending()
         return result
 
-    def _trim_tokens(self) -> None:
-        while sum(e["token_use"] for e in self.token_stack) >= MAX_TOKEN and self.token_stack:
-            self.token_stack.pop(0)
-            if self.token_stack:
-                self.token_stack.pop(0)
-
+    # ------------------------------------------------------------ 请求
     @staticmethod
     def _url(base: str) -> str:
         return base if base.endswith("/chat/completions") else base + "/chat/completions"
 
-    def _request(self, name: str, messages: list[dict]) -> tuple[bool, str, dict]:
+    @staticmethod
+    def _context_exceeded(status: int, text: str) -> bool:
+        low = (text or "").lower()
+        return ("context_length_exceeded" in low
+                or (status in (400, 413) and any(
+                    k in low for k in ("context length", "maximum context", "too many tokens",
+                                       "exceeds the", "token limit", "上下文"))))
+
+    def _request(self, name: str, messages: list[dict], task: Task | None = None,
+                 single: bool = False, max_tokens: int | None = None) -> tuple[bool, str, dict]:
         conf = self.store.client(name)
         client = self.clients.get(name)
         if client is None:
             return False, name + " 客户端未初始化", {}
         url = self._url(conf.get("api_url", "").rstrip("/"))
-        payload = {"model": conf.get("model", ""), "messages": messages}
+        payload: dict[str, Any] = {"model": conf.get("model", ""), "messages": messages}
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
         last = ""
         for attempt in range(3):
+            if task is not None and self._expired(task):
+                return False, "请求已过期", {}
             try:
                 r = client.post(url, json=payload)
                 if r.status_code == 200:
                     data = r.json()
                     return True, data["choices"][0]["message"]["content"] or "", data.get("usage", {}) or {}
-                last = f"{name} HTTP {r.status_code}: {r.text[:200]}"
+                if name == "chat" and self._context_exceeded(r.status_code, r.text):
+                    self._last_code = "CONTEXT_LIMIT"
+                    return False, "上下文超限", {}
+                last = f"{name} HTTP {r.status_code}"
                 if r.status_code not in (429, 500, 502, 503, 504):
                     break
-            except Exception as e:
-                last = f"{name} 请求失败: {e}"
-            if attempt < 2:
+            except Exception:
+                last = f"{name} 请求失败"
+            if attempt < 2 and not single:
                 time.sleep(0.8 * (attempt + 1))
+        self._last_code = "UPSTREAM_FAILED"
         return False, last, {}
 
-    def request_chat(self, messages: list[dict]) -> tuple[bool, str, dict]:
-        return self._request("chat", messages)
+    def request_chat(self, messages: list[dict], task: Task | None = None,
+                     single: bool = False) -> tuple[bool, str, dict]:
+        cfg = self.store.memory()
+        return self._request("chat", messages, task=task, single=single,
+                             max_tokens=int(cfg["reply_reserve"]))
 
     def _emotion(self, task: Task, message: str) -> tuple[str, dict]:
         text = (f"问：{task.prompt}\n答：{message}\n请分析上面对话发生时回答者的状态。"
@@ -253,7 +345,7 @@ class LLMManager:
     def _translate(self, task: Task, message: str) -> tuple[str, dict]:
         if task.target_lang not in (1, 2):
             return "", {}
-        time.sleep(0.4)  # 与情绪请求错峰，避免共用后端时触发 QPS 限流
+        time.sleep(0.4)
         text = ("Please translate the following into " + TARGET_LANG[task.target_lang - 1]
                 + " without further explanation.:\n" + message + "。")
         ok, content, usage = self._request("translate", [
@@ -265,6 +357,11 @@ class LLMManager:
     def generate_proactive(self, summary: str) -> dict:
         with self.lock:
             chara = self.current_chara_name
-        task = Task(prompt=self.prompts.user_message(summary), source="proactive",
-                    chara_name=chara)
+        # 不设 system_prompt：由 prepare 的 proactive 分支注入 PROACTIVE_RULES 与记忆检索。
+        task = Task(prompt=summary, source="proactive", chara_name=chara)
         return self.submit(task)
+
+
+def cost_of(messages: list[dict]) -> int:
+    """本地字节估算的轻量实现，仅用于判断精简请求是否与原文完全相同。"""
+    return sum(len((m.get("content") or "").encode("utf-8")) for m in messages)

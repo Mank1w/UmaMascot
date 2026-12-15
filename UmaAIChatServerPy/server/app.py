@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from .catalog import MAX_PER_KIND, PerformanceCatalog
 from .config import ConfigStore
 from .llm import LLMManager, Task
+from .memory import MemoryService
 from .prompt import PromptBuilder
 from .perception.trigger import PendingProactive, PerceptionLoop
 from .tts import TTSManager
@@ -22,9 +23,15 @@ VERSION = "1.0.0"
 
 def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
                loop: PerceptionLoop, pending: PendingProactive,
-               catalog: PerformanceCatalog, prompts: PromptBuilder) -> FastAPI:
+               catalog: PerformanceCatalog, prompts: PromptBuilder,
+               memory: MemoryService | None = None) -> FastAPI:
+    mem = memory
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # 先初始化存储与提取线程，再启动感知与对话队列。
+        if mem is not None:
+            mem.start()
         llm.start()
         tts.start()
         if not loop.is_alive():
@@ -32,7 +39,10 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
         try:
             yield
         finally:
+            # 先停采样、禁止新提取与写回，再唤醒提取线程。
             loop.stop()
+            if mem is not None:
+                mem.stop()
             pending.clear()
             tts.shutdown()
 
@@ -65,12 +75,25 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
                 "perception": bool(store.perception().get("enabled"))}
 
     @app.post("/v1/chat")
-    async def chat(prompt: str = Form(""), emotion: str = Form(""), language: str = Form("0"),
-                   chara: str = Form("")):
+    async def chat(request: Request, prompt: str = Form(""), emotion: str = Form(""),
+                   language: str = Form("0"), chara: str = Form("")):
         llm.set_current_chara(chara)
         task = Task(prompt=prompt, emotion=emotion or "思考,打招呼,一般对话,鼓励",
                     target_lang=_int(language), chara_name=chara)
-        result = await asyncio.to_thread(llm.submit, task)
+
+        async def watch_disconnect() -> None:
+            try:
+                while not await request.is_disconnected():
+                    await asyncio.sleep(0.5)
+                llm.cancel_task(task)
+            except Exception:
+                pass
+
+        watcher = asyncio.create_task(watch_disconnect())
+        try:
+            result = await asyncio.to_thread(llm.submit, task)
+        finally:
+            watcher.cancel()
         return JSONResponse(result)
 
     @app.post("/v1/setSystemPrompt")
@@ -117,6 +140,12 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
     def perception_update(payload: dict[str, Any] = Body(default_factory=dict)):
         applied = store.update_perception(payload)
         loop.notify()
+        if mem is not None and applied:
+            # 黑名单变化或关闭感知：增加 revision，丢弃待提取样本与待播报。
+            mem.invalidate(reason="perception")
+            if "enabled" in applied and not applied["enabled"]:
+                loop.reset_stability()
+                pending.clear()
         return {"ok": True, "applied": applied, "status": loop.status()}
 
     @app.get("/v1/perception/status")
@@ -131,6 +160,8 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
     def config_llm(payload: dict[str, Any] = Body(default_factory=dict)):
         changes = store.update_llm(payload)
         llm.rebuild_clients(changes)
+        if mem is not None:
+            mem.invalidate(reason="llm_config")
         return {"ok": True, "applied": {k: {f: ("********" if f == "api_key" else v)
                                             for f, v in fields.items()}
                                         for k, fields in changes.items()},
@@ -149,8 +180,9 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
         key = chara.strip() or llm.current_chara_name
         p = store.persona()
         info = prompts.library.info(key)
+        # 旧记忆字段在新版恒为空，保留字段仅为兼容旧客户端。
         return {"name": p.get("name", ""), "user_title": p.get("user_title", ""),
-                "text": p.get("text", ""), "memory": p.get("memory", ""),
+                "text": p.get("text", ""), "memory": "",
                 "default_text": prompts.default_text(key),
                 "resolved_name": prompts.settings(key).get("name", ""),
                 "chara": info["chara"], "has_default": info["has_default"]}
@@ -196,6 +228,52 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
             store.update_performance({"emotion_fallback": bool(payload["emotion_fallback"])})
         return {**result, "items": catalog.items(), "selected": catalog.selected(),
                 "enabled_count": catalog.enabled_count(), "limit": MAX_PER_KIND}
+
+    # ------------------------------------------------------------ 记忆系统（§7.1）
+    @app.get("/v1/memory")
+    def memory_list():
+        if mem is None:
+            return {"ok": False, "code": "STORE_UNAVAILABLE", "message": "记忆库暂不可用"}
+        return mem.list_items()
+
+    @app.post("/v1/memory/add")
+    def memory_add(payload: dict[str, Any] = Body(default_factory=dict)):
+        if mem is None:
+            return {"ok": False, "code": "STORE_UNAVAILABLE", "message": "记忆库暂不可用"}
+        scope = payload.get("scope")
+        text = payload.get("text")
+        ttl = payload.get("ttl_days", 0)
+        if not isinstance(scope, str) or not isinstance(text, str):
+            return {"ok": False, "code": "INVALID_INPUT", "message": "输入无效，请检查内容"}
+        if isinstance(ttl, bool) or ttl not in (0, 7, 30, 90):
+            return {"ok": False, "code": "INVALID_INPUT", "message": "期限必须是 0 / 7 / 30 / 90"}
+        result = mem.add_item(scope, text, ttl)
+        if not result.get("ok"):
+            return result
+        return {"ok": True, "result": result["result"], "item": result.get("item")}
+
+    @app.post("/v1/memory/delete")
+    def memory_delete(payload: dict[str, Any] = Body(default_factory=dict)):
+        if mem is None:
+            return {"ok": False, "code": "STORE_UNAVAILABLE", "message": "记忆库暂不可用"}
+        mid = payload.get("id")
+        if not isinstance(mid, str):
+            return {"ok": False, "code": "INVALID_INPUT", "message": "输入无效"}
+        return mem.delete_item(mid)
+
+    @app.post("/v1/config/memory")
+    def config_memory(payload: dict[str, Any] = Body(default_factory=dict)):
+        allowed = {"enabled", "auto_chat", "auto_screen"}
+        clean = {k: payload[k] for k in allowed if k in payload and isinstance(payload[k], bool)}
+        if not clean:
+            return {"ok": False, "code": "INVALID_INPUT", "message": "没有可更新的开关"}
+        applied = store.update_memory(clean)
+        if not applied:
+            return {"ok": False, "code": "CONFIG_WRITE_FAILED", "message": "配置写入失败"}
+        if mem is not None:
+            # 开关变化（关闭记忆 / 改变提取权限）增加 revision，丢弃待提取样本。
+            mem.invalidate(reason="config_memory")
+        return {"ok": True, "settings": {k: bool(store.memory()[k]) for k in allowed}}
 
     @app.post("/v1/shutdown")
     def shutdown():

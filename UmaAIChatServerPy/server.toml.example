@@ -39,6 +39,18 @@ selected = []
 disabled = []
 emotion_fallback = false
 
+# 记忆系统：预算三项按主聊天模型的实际限制填写（字节估算，非计费 token）。
+# context_window >= 2048，reply_reserve >= 128，safety_margin >= 128，
+# 三者须满足 context_window - reply_reserve - safety_margin >= 1024。
+# 无效时整组预算回退默认值。下方三个布尔开关可在设置页修改。
+[memory]
+context_window = 8192
+reply_reserve = 768
+safety_margin = 512
+enabled = true
+auto_chat = false
+auto_screen = false
+
 [perception]
 enabled = false
 sample_interval = 60

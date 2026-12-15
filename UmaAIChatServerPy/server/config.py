@@ -38,6 +38,14 @@ DEFAULTS: dict[str, Any] = {
         "selected": [],
         "emotion_fallback": False,
     },
+    "memory": {
+        "context_window": 8192,
+        "reply_reserve": 768,
+        "safety_margin": 512,
+        "enabled": True,
+        "auto_chat": False,
+        "auto_screen": False,
+    },
     "perception": {
         "enabled": False,
         "sample_interval": 60,
@@ -57,6 +65,33 @@ DEFAULTS: dict[str, Any] = {
 
 CLIENT_KEYS = ("chat", "emotion", "translate")
 MASK = "********"
+MEMORY_INT_KEYS = ("context_window", "reply_reserve", "safety_margin")
+MEMORY_BOOL_KEYS = ("enabled", "auto_chat", "auto_screen")
+
+
+def validate_memory(data: dict[str, Any]) -> tuple[bool, str]:
+    """校验 [memory] 预算三项；无效时由调用方整组回退默认值。
+
+    三项必须是整数且排除布尔值（Python bool 是 int 子类），窗口 >= 2048，
+    回复预留 >= 128，余量 >= 128，剩余输入预算 >= 1024。
+    """
+    m = data.get("memory") or {}
+    values = []
+    for key in MEMORY_INT_KEYS:
+        value = m.get(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return False, f"memory.{key} 必须为整数"
+        values.append(value)
+    window, reserve, margin = values
+    if window < 2048:
+        return False, "memory.context_window 至少 2048"
+    if reserve < 128:
+        return False, "memory.reply_reserve 至少 128"
+    if margin < 128:
+        return False, "memory.safety_margin 至少 128"
+    if window - reserve - margin < 1024:
+        return False, "memory 剩余输入预算至少 1024"
+    return True, ""
 
 
 def _deep_merge(base: dict, incoming: dict) -> dict:
@@ -82,6 +117,7 @@ class ConfigStore:
         self.path = Path(path)
         self.lock = threading.RLock()
         self.data: dict[str, Any] = {}
+        self.memory_warning = ""  # 记录一次配置警告，供日志与设置页读取
         self.load()
 
     def load(self) -> None:
@@ -91,6 +127,14 @@ class ConfigStore:
             with self.path.open("rb") as f:
                 loaded = tomllib.load(f)
             self.data = _deep_merge(DEFAULTS, loaded)
+            ok, reason = validate_memory(self.data)
+            if not ok:
+                # 三项预算任一无效，整组回退默认值；其余配置保持不变。
+                self.data["memory"].update(copy.deepcopy({
+                    k: DEFAULTS["memory"][k] for k in MEMORY_INT_KEYS
+                }))
+                self.memory_warning = reason
+                print(f"[config] 警告：{reason}，memory 预算已回退默认值", flush=True)
 
     def _write_document(self, doc: tomlkit.TOMLDocument) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +146,15 @@ class ConfigStore:
         with self.lock:
             doc = tomlkit.parse(self.path.read_text(encoding="utf-8"))
             for section, values in self.data.items():
-                if isinstance(values, dict):
+                if section == "memory":
+                    # 预算三项与开关都写回；warning 是只读运行态，不落盘。
+                    table = doc.get(section)
+                    if table is None:
+                        table = tomlkit.table()
+                        doc[section] = table
+                    for k in (*MEMORY_INT_KEYS, *MEMORY_BOOL_KEYS):
+                        table[k] = values[k]
+                elif isinstance(values, dict):
                     table = doc.get(section)
                     if table is None:
                         table = tomlkit.table()
@@ -131,23 +183,65 @@ class ConfigStore:
         with self.lock:
             return copy.deepcopy(self.data["persona"])
 
+    def memory(self) -> dict[str, Any]:
+        with self.lock:
+            return copy.deepcopy(self.data["memory"])
+
     def performance(self) -> dict[str, Any]:
         with self.lock:
             return copy.deepcopy(self.data["performance"])
 
-    def update_persona(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """自定义设定：名字、称呼、人设正文、记忆文本（空正文表示使用当前角色默认人设）。
+    def clear_legacy_memory(self, snapshot: str) -> bool:
+        """旧 [persona].memory 只在磁盘原值仍等于启动快照时清空（原子写回）。
 
+        返回是否实际清理。数据库导入成功后由 MemoryStore 调用；若期间用户改过
+        该字段则保留原值并报告配置警告，避免丢失并发写入。
+        """
+        with self.lock:
+            try:
+                doc = tomlkit.parse(self.path.read_text(encoding="utf-8"))
+                persona = doc.get("persona")
+                if persona is None or str(persona.get("memory", "")) != snapshot:
+                    return False
+                persona["memory"] = ""
+                self._write_document(doc)
+                with self.path.open("rb") as f:
+                    self.data = _deep_merge(DEFAULTS, tomllib.load(f))
+                return True
+            except (OSError, ValueError, TypeError):
+                return False
+
+    def update_persona(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """自定义设定：名字、称呼、人设正文（空正文表示使用当前角色默认人设）。
+
+        旧记忆字段不再接受写入；长期记忆统一由 SQLite 记忆库管理。
         「正文与默认模板一致 → 置空」的规范化由路由层按当前角色完成，此处只负责存取。
         """
         with self.lock:
             applied = {}
-            for field in ("name", "user_title", "text", "memory"):
+            for field in ("name", "user_title", "text"):
                 if field in payload and isinstance(payload[field], str):
                     value = payload[field]
                     self.data["persona"][field] = value
                     applied[field] = value
             self.save()
+            return applied
+
+    def update_memory(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """只接收布尔开关 enabled / auto_chat / auto_screen 的非空子集。
+
+        预算三项不通过设置页修改，只能由部署者编辑 server.toml。
+        """
+        with self.lock:
+            applied: dict[str, bool] = {}
+            for key in MEMORY_BOOL_KEYS:
+                if key in payload:
+                    value = payload[key]
+                    if isinstance(value, bool):
+                        self.data["memory"][key] = value
+                        applied[key] = value
+            if applied:
+                self.save()
             return applied
 
     def update_performance(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -227,11 +321,13 @@ class ConfigStore:
         data = self.get()
         for name in CLIENT_KEYS:
             data[name]["api_key"] = mask_key(data[name].get("api_key", ""))
+        memory = data["memory"]
+        memory["warning"] = self.memory_warning
         return {
             "port": data["port"],
             "chat": data["chat"], "emotion": data["emotion"], "translate": data["translate"],
             "persona": data["persona"], "performance": data["performance"],
-            "perception": data["perception"],
+            "perception": data["perception"], "memory": memory,
         }
 
 
@@ -257,6 +353,10 @@ def _default_document() -> tomlkit.TOMLDocument:
     for k, v in DEFAULTS["perception"].items():
         per.add(k, v)
     doc.add("perception", per)
+    mem = tomlkit.table()
+    for k, v in DEFAULTS["memory"].items():
+        mem.add(k, v)
+    doc.add("memory", mem)
     return doc
 
 

@@ -55,11 +55,13 @@ class PendingProactive:
 
 
 class PerceptionLoop(threading.Thread):
-    def __init__(self, store: ConfigStore, llm: LLMManager, pending: PendingProactive):
+    def __init__(self, store: ConfigStore, llm: LLMManager, pending: PendingProactive,
+                 memory=None):
         super().__init__(name="perception-loop", daemon=True)
         self.store = store
         self.llm = llm
         self.pending = pending
+        self.memory = memory
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
         self.lock = threading.RLock()
@@ -79,6 +81,14 @@ class PerceptionLoop(threading.Thread):
     def notify(self) -> None:
         """配置更新后唤醒采样线程，使开关与采样间隔即时生效。"""
         self.wake_event.set()
+
+    def reset_stability(self) -> None:
+        """关闭感知 / 黑名单变化时清空指纹与稳定计数（§5.4.3）。"""
+        with self.lock:
+            self.last_fingerprint = ""
+            self.stable_fingerprint = ""
+            self.stable_hits = 0
+            self.last_capture = {}
 
     def status(self) -> dict[str, Any]:
         cfg = self.store.perception()
@@ -144,6 +154,14 @@ class PerceptionLoop(threading.Thread):
             self.last_fingerprint = fp
             self.stable_fingerprint, self.stable_hits = "", 0
         self.last_trigger = time.time()
+
+        # §5.1：通过全部筛选后，在 generate_proactive 前交付一次屏幕样本用于记忆提取。
+        capture_version = time.time()
+        if self.memory is not None:
+            snap = self.memory.snapshot()
+            self.memory.offer_screen(snap["role"], snap["epoch"], snap["revision"],
+                                     shot, int(capture_version))
+
         reply = self.llm.generate_proactive(shot["summary"])
         with self.lock:
             self.daily_count += 1

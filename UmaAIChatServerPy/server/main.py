@@ -18,6 +18,7 @@ from server.config import ConfigStore  # noqa: E402
 from server.prompt import PromptBuilder  # noqa: E402
 from server.persona_library import PersonaLibrary  # noqa: E402
 from server.llm import LLMManager  # noqa: E402
+from server.memory import MemoryService  # noqa: E402
 from server.perception.trigger import PendingProactive, PerceptionLoop  # noqa: E402
 from server.tts import TTSManager  # noqa: E402
 
@@ -35,10 +36,12 @@ def main() -> None:
     library = PersonaLibrary()
     prompts = PromptBuilder(store, catalog, library)
     llm = LLMManager(store, catalog, prompts)
+    memory = MemoryService(store, prompts, llm, library)
+    llm.memory = memory
     tts = TTSManager(store, Path(args.work_dir))
     pending = PendingProactive(int(store.perception().get("proactive_ttl", 300)))
-    loop = PerceptionLoop(store, llm, pending)
-    app = create_app(store, llm, tts, loop, pending, catalog, prompts)
+    loop = PerceptionLoop(store, llm, pending, memory=memory)
+    app = create_app(store, llm, tts, loop, pending, catalog, prompts, memory=memory)
 
     port = args.port or int(store.get().get("port", 32679))
     app.state.actual_port = port
