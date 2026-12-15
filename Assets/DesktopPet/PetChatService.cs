@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using UnityEngine;
-using UnityEngine.Networking;
 
 namespace DesktopPet
 {
@@ -24,6 +23,11 @@ namespace DesktopPet
         public int CompletionTokens;
         /// <summary>服务端进程启动以来累计消耗 token，用于「累计 443K / 1.3M」这类展示。</summary>
         public int SessionTokens;
+
+        /// <summary>结构化错误码：PERSONA_TOO_LONG / INPUT_TOO_LONG / CONTEXT_LIMIT /
+        /// UPSTREAM_FAILED / EMPTY_REPLY / CANCELLED。非空表示该轮没有有效回复。</summary>
+        public string Code;
+        public string Error;
 
         public string DisplayText
         {
@@ -81,8 +85,9 @@ namespace DesktopPet
     ///   / chara(当前素材包角色名，用于自定义设定留空时取名)
     /// 响应 JSON：{"Message":"...","Emotion":"...","Translate":"...","Action":"...","Face":"...",
     ///            "ActionAsset":"...","ActionMiniAsset":"...","FaceAsset":"...","FaceMiniAsset":"...",
-    ///            "Tokens":123,"PromptTokens":100,"CompletionTokens":23,"SessionTokens":4567}
-    /// 展示取 Translate 非空优先，否则取 Message。失败时返回明确提示，不永久等待。
+    ///            "Tokens":123,"PromptTokens":100,"CompletionTokens":23,"SessionTokens":4567,
+    ///            "Code":"","Error":""}
+    /// 展示取 Translate 非空优先，否则取 Message。Code 非空为结构化错误（不播放动作、无 token 标签）。
     /// </summary>
     public class RemoteChatService : IChatService
     {
@@ -107,26 +112,39 @@ namespace DesktopPet
 
         private IEnumerator Routine(string message, Action<ChatReply> onReply)
         {
-            var form = new WWWForm();
-            form.AddField("prompt", message);
-            form.AddField("emotion", _emotionCsv);
-            form.AddField("language", "0");
-            form.AddField("chara", _charaName != null ? (_charaName() ?? string.Empty) : string.Empty);
-            using (var req = UnityWebRequest.Post(Endpoint, form))
+            // 走 PetLocalHttp（HttpWebRequest + Proxy=null）：系统代理开启时
+            // UnityWebRequest 到本地服务端的请求会被代理转发成 502，对话直接失效。
+            string form = PetLocalHttp.EncodeForm(
+                "prompt", message,
+                "emotion", _emotionCsv,
+                "language", "0",
+                "chara", _charaName != null ? (_charaName() ?? string.Empty) : string.Empty);
+            string body = null;
+            string error = null;
+            yield return PetLocalHttp.PostForm(Endpoint, form, Mathf.CeilToInt(_timeout),
+                b => body = b, e => error = e);
+            if (body != null)
             {
-                req.timeout = Mathf.CeilToInt(_timeout);
-                yield return req.SendWebRequest();
-                if (req.result == UnityWebRequest.Result.Success)
+                var reply = JsonUtility.FromJson<ChatReply>(body);
+                if (reply == null) reply = new ChatReply();
+                // 结构化错误：用服务端给出的安全中文提示作为唯一一条消息，
+                // 不播放动作 / 无 token 标签（由 PetRuntime 依据 Code 判断）。
+                if (!string.IsNullOrEmpty(reply.Code))
                 {
-                    var reply = JsonUtility.FromJson<ChatReply>(req.downloadHandler.text);
-                    if (reply == null) reply = new ChatReply();
-                    if (string.IsNullOrEmpty(reply.DisplayText))
-                        reply.Message = "（服务端返回空回复）";
-                    if (onReply != null) onReply(reply);
-                    yield break;
+                    reply.Message = string.IsNullOrEmpty(reply.Error)
+                        ? "（本轮回复失败）" : reply.Error;
+                    reply.Translate = string.Empty;
+                    reply.Tokens = 0;
                 }
-                PetLog.Write("Chat failed: " + req.error);
+                else if (string.IsNullOrEmpty(reply.DisplayText))
+                {
+                    reply.Code = "EMPTY_REPLY";
+                    reply.Message = "（服务端返回空回复）";
+                }
+                if (onReply != null) onReply(reply);
+                yield break;
             }
+            PetLog.Write("Chat failed: " + (error ?? "empty response"));
             var text = "（无法连接服务端：" + Endpoint + "）请检查服务端是否已启动。";
             if (onReply != null) onReply(new ChatReply { Message = text, Emotion = "默认", Translate = "" });
         }

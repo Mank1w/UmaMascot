@@ -1,8 +1,6 @@
 using System;
 using System.Collections;
-using System.Text;
 using UnityEngine;
-using UnityEngine.Networking;
 
 namespace DesktopPet
 {
@@ -59,9 +57,79 @@ namespace DesktopPet
         public string name;
         public string user_title;
         public string text;
-        public string memory;
         public string default_text;
         public string resolved_name;
+    }
+
+    // ---------------------------------------------------------------- 记忆系统（§7.2）
+    [Serializable]
+    public class MemoryItem
+    {
+        public string id;
+        public string scope;
+        public string source;
+        public string text;
+        public long created_at;
+        public long updated_at;
+        public long expires_at;
+    }
+
+    [Serializable]
+    public class MemorySettings
+    {
+        public bool enabled;
+        public bool auto_chat;
+        public bool auto_screen;
+        public string warning;
+    }
+
+    /// <summary>GET /v1/memory 完整响应；业务错误（ok=false）时 code/message 有值。</summary>
+    [Serializable]
+    public class MemoryView
+    {
+        public bool ok;
+        public string code;
+        public string message;
+        public string chara;
+        public MemorySettings settings;
+        public bool perception_enabled;
+        public int count;
+        public int limit;
+        public MemoryItem[] items;
+    }
+
+    [Serializable]
+    public class MemoryAddPayload
+    {
+        public string scope;
+        public string text;
+        public int ttl_days;
+        public string id; // 删除时复用同一个类；添加时忽略
+    }
+
+    [Serializable]
+    public class MemoryDeletePayload { public string id; }
+
+    /// <summary>/v1/config/memory 单字段开关：避免局部提交把另两项序列化为 false。</summary>
+    [Serializable]
+    public class MemoryTogglePayload
+    {
+        public bool enabled;
+        public bool auto_chat;
+        public bool auto_screen;
+        public bool HasField;
+    }
+
+    [Serializable]
+    public class MemoryAck
+    {
+        public bool ok;
+        public string result;
+        public string code;
+        public string message;
+        public MemoryItem item;
+        public bool deleted;
+        public MemorySettings settings;
     }
 
     [Serializable]
@@ -115,7 +183,6 @@ namespace DesktopPet
         public string name;
         public string user_title;
         public string text;
-        public string memory;
     }
 
     [Serializable]
@@ -132,7 +199,8 @@ namespace DesktopPet
     [Serializable]
     public class IntervalPayload { public int sample_interval; }
 
-    /// <summary>设置子页面与右键菜单共用的 HTTP 封装；全部为协程，不阻塞主线程。</summary>
+    /// <summary>设置子页面与右键菜单共用的 HTTP 封装；全部为协程，不阻塞主线程。
+    /// 内部统一走 PetLocalHttp（HttpWebRequest + Proxy=null），不受系统代理影响。</summary>
     public static class PetSettingsService
     {
         public static string ServiceBase(string chatEndpoint)
@@ -144,41 +212,20 @@ namespace DesktopPet
 
         public static IEnumerator Get(string url, Action<string> ok, Action<string> fail)
         {
-            using (var req = UnityWebRequest.Get(url))
+            yield return PetLocalHttp.Get(url, 8, ok, error =>
             {
-                req.timeout = 8;
-                yield return req.SendWebRequest();
-                if (req.result == UnityWebRequest.Result.Success)
-                {
-                    if (ok != null) ok(req.downloadHandler.text);
-                }
-                else
-                {
-                    PetLog.Write("Settings GET failed: " + url + " " + req.error);
-                    if (fail != null) fail(req.error);
-                }
-            }
+                PetLog.Write("Settings GET failed: " + url + " " + error);
+                if (fail != null) fail(error);
+            });
         }
 
         public static IEnumerator PostJson(string url, string body, Action<string> ok, Action<string> fail)
         {
-            using (var req = new UnityWebRequest(url, "POST"))
+            yield return PetLocalHttp.PostJson(url, body, 12, ok, error =>
             {
-                req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body ?? "{}"));
-                req.downloadHandler = new DownloadHandlerBuffer();
-                req.SetRequestHeader("Content-Type", "application/json");
-                req.timeout = 12;
-                yield return req.SendWebRequest();
-                if (req.result == UnityWebRequest.Result.Success)
-                {
-                    if (ok != null) ok(req.downloadHandler.text);
-                }
-                else
-                {
-                    PetLog.Write("Settings POST failed: " + url + " " + req.error);
-                    if (fail != null) fail(req.error);
-                }
-            }
+                PetLog.Write("Settings POST failed: " + url + " " + error);
+                if (fail != null) fail(error);
+            });
         }
     }
 }

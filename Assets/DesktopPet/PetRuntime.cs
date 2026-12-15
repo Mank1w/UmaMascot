@@ -5,7 +5,6 @@ using System.Linq;
 using System.IO;
 using UnityEngine;
 using UnityEngine.EventSystems;
-using UnityEngine.Networking;
 using Kirurobo;
 
 namespace DesktopPet
@@ -64,6 +63,11 @@ namespace DesktopPet
         private PetConfigData _cfg;
         private PetUI _ui;
         private IChatService _chat;
+        /// <summary>本地递增请求编号：角色切换 / 重入时废弃旧回调（§3.2.4）。</summary>
+        private int _chatRequestSerial;
+        private string _chatRequestChara;
+        /// <summary>角色同步协程序号：切换模型后旧协程立即退出（§8.2）。</summary>
+        private int _syncCharaSerial;
         private UniWindowController _uwc;
         private PetMode _mode;
         private bool _loading;
@@ -346,6 +350,9 @@ namespace DesktopPet
                 _ui.ShowToast("当前已经是「" + info.DisplayName + "」");
                 return;
             }
+
+            // 废弃在途对话回调：旧回复不得补入气泡 / 播放动作 / 关闭新一轮等待态（§3.2.4）。
+            if (_ui != null) _ui.CancelPending();
 
             _cfg.CharaId = id;
             _cfg.CharacterName = info.DisplayName;
@@ -1366,22 +1373,27 @@ namespace DesktopPet
 
         private void OnChatSubmit(string text)
         {
+            // 一次提交只追加一次用户句；序号在 PetUI.Submit 中已递增并进入等待态（§3.2.4）。
             _ui.AppendMessage(true, text);
+            int serial = _ui.CurrentRequestSerial;
+            string charaAtSubmit = _cfg != null ? _cfg.CharacterName : string.Empty;
             _ui.SetThinking(true);
             _chat.Send(this, text, reply =>
             {
+                // 请求已过期（角色切换 / 新一轮）或角色已变：不补入回复、不播放动作、不改等待态。
+                if (serial != _ui.CurrentRequestSerial || charaAtSubmit != (_cfg != null ? _cfg.CharacterName : string.Empty))
+                    return;
                 _ui.SetThinking(false);
+                _ui.EndWait(serial);
                 var shown = reply != null ? reply.DisplayText : "（界面演示）没有收到回复。";
-                if (reply != null && reply.Tokens > 0)
-                {
+                bool isError = reply != null && !string.IsNullOrEmpty(reply.Code);
+                if (!isError && reply != null && reply.Tokens > 0)
                     // 用户句不显示 token；只在 LLM 回复句下方显示本轮输入 + 输出总用量（12px 小字）。
                     _ui.AppendMessage(false, shown, "本轮 " + PetUI.FormatTokens(reply.Tokens));
-                }
                 else
-                {
                     _ui.AppendMessage(false, shown);
-                }
-                if (_performance != null) _performance.Play(reply);
+                // 错误只形成一条提示，不播放动作。
+                if (!isError && _performance != null) _performance.Play(reply);
             });
         }
 
@@ -1420,23 +1432,18 @@ namespace DesktopPet
             }
         }
 
-        /// <summary>主动发言通路：按既有节流节奏轮询服务端待播报队列，空响应则本轮不弹。</summary>
+        /// <summary>主动发言通路：按既有节流节奏轮询服务端待播报队列，空响应则本轮不弹。
+        /// 走 PetLocalHttp 直连，不受系统代理影响（同 BUG-002 修复）。</summary>
         private IEnumerator PullProactive(Action<ChatReply> done)
         {
             ChatReply reply = null;
             string url = PetSettingsService.ServiceBase(_cfg.ChatEndpoint) + "/v1/proactive/pull";
-            using (var req = UnityWebRequest.Get(url))
+            string body = null;
+            yield return PetLocalHttp.Get(url, 8, b => body = b,
+                e => PetLog.Write("Proactive pull failed: " + e));
+            if (body != null)
             {
-                req.timeout = 8;
-                yield return req.SendWebRequest();
-                if (req.result == UnityWebRequest.Result.Success && req.downloadHandler != null)
-                {
-                    reply = JsonUtility.FromJson<ChatReply>(req.downloadHandler.text);
-                }
-                else
-                {
-                    PetLog.Write("Proactive pull failed: " + req.error);
-                }
+                reply = JsonUtility.FromJson<ChatReply>(body);
             }
             if (done != null) done(reply);
         }
@@ -1447,21 +1454,26 @@ namespace DesktopPet
         /// </summary>
         private IEnumerator SyncCharaRoutine()
         {
+            int serial = ++_syncCharaSerial;
+            string chara = _cfg != null ? _cfg.CharacterName : string.Empty;
             string url = PetSettingsService.ServiceBase(_cfg.ChatEndpoint) + "/v1/config/chara";
-            string body = JsonUtility.ToJson(new CharaPayload { chara = _cfg.CharacterName });
+            string body = JsonUtility.ToJson(new CharaPayload { chara = chara });
             for (int i = 0; i < 20; i++)
             {
+                if (serial != _syncCharaSerial) yield break;  // 角色已切换，旧协程退出
                 bool ok = false;
                 yield return StartCoroutine(PetSettingsService.PostJson(
                     url, body, _ => { ok = true; }, _ => { }));
+                if (serial != _syncCharaSerial) yield break;
                 if (ok)
                 {
-                    PetLog.Write("Chara synced: " + _cfg.CharacterName);
+                    PetLog.Write("Chara synced: " + chara);
                     yield break;
                 }
                 yield return new WaitForSeconds(0.5f);
             }
-            PetLog.Write("WARN: chara sync failed: " + _cfg.CharacterName);
+            if (serial == _syncCharaSerial)
+                PetLog.Write("WARN: chara sync failed: " + chara);
         }
 
         // ---------------------------------------------------------------- 自主走动

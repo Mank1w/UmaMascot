@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using UnityEngine;
-using UnityEngine.Networking;
 
 namespace DesktopPet
 {
@@ -49,15 +48,12 @@ namespace DesktopPet
 
         private static IEnumerator Health(Action<bool> done)
         {
-            using (var req = UnityWebRequest.Get(_base + "/v1/health"))
-            {
-                req.timeout = 2;
-                yield return req.SendWebRequest();
-                bool ok = req.result == UnityWebRequest.Result.Success &&
-                          req.downloadHandler != null &&
-                          req.downloadHandler.text.Contains("UmaAIChatServerPy");
-                if (done != null) done(ok);
-            }
+            // 走 PetLocalHttp（Proxy=null 直连）：系统代理开启时 UnityWebRequest 会被
+            // 代理转发成 502，导致这里误判「服务端未就绪」并轮询超时。
+            string body = null;
+            yield return PetLocalHttp.Get(_base + "/v1/health", 2, b => body = b, null);
+            bool ok = body != null && body.Contains("UmaAIChatServerPy");
+            if (done != null) done(ok);
         }
 
         private static bool Launch(PetConfigData cfg)
@@ -123,6 +119,7 @@ namespace DesktopPet
                 req.Method = "POST";
                 req.Timeout = 1500;
                 req.ContentLength = 0;
+                req.Proxy = null; // 直连本地服务端，不依赖系统代理绕过列表
                 using (var resp = (HttpWebResponse)req.GetResponse()) { }
             }
             catch (Exception e)

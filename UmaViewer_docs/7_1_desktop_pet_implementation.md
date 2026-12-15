@@ -1013,3 +1013,38 @@ camY = Lerp(CameraNormalY, ViewerFaceY, k)
 | `PetRuntime.cs` | `ApplyWindowForMode` 调任务栏开关；`OnTrayAction` 重排（右键 → `ShowTrayMenuAt`）；`ShowTrayMenuAt` / `EndTrayMenu` / Update 检测；`SetPetWindowMasked` / `OverlayWindowRoutine` 增 `showCharacterAfter`；托盘菜单期间停气泡 / 散步循环、临时置顶 |
 
 **验证**：编译 0 `error CS`（`verification\tray_menu_compile.log`）、Win64 构建成功（`verification\tray_menu_build.log`）。实机：主窗口 exstyle=0x88（TOPMOST|TOOLWINDOW，任务栏无图标）；模拟托盘右键（向托盘窗口 PostMessage）日志 `Tray: menu at cursor 1927,1035, win=268x432, pos=(1671,139)`（光标上方、右缘对齐）且窗口过渡正常；模拟托盘左键后 `Overlay window: 268x432 -> 160x200, pos=(1995,547)`（回到折叠位置）。视觉观感（菜单贴图标弹出、关闭后桌宠回位、任务栏不出现图标）请用户 GUI 实机确认。
+
+## 26. 第二十四轮：系统代理开启后一键启动失效修复（BUG-002，2026-12-15）
+
+### 26.1 现象与根因（2026-12-15 上午诊断）
+
+开启 Windows 系统代理（127.0.0.1:7897，绕过列表含 `localhost;127.*;<local>`）后，双击发布版 `UmaDesktopPet.exe`「一键启动失效」：服务端看似没被拉起、对话不可用。诊断（`Builds/Win64/DesktopPet/pet_runtime.log`，当时代码未改）结论：
+
+- 服务端进程**确实被 `Process.Start` 拉起**（`Server: launched ... server.exe`），但客户端所有到 `http://127.0.0.1:32679` 的 **UnityWebRequest 请求被代理劫持**，代理节点连不回本机端口，返回 `HTTP/1.1 502 Bad Gateway`（30+ 次 `Settings POST failed` / `Proactive pull failed`，最终 `Server: health check timed out`）。
+- 因果链：Health 502 → 误判服务端未就绪并轮询超时；业务请求（对话/设置/角色同步/主动发言）同样 502；退出时 `Shutdown()` 把刚拉起的服务端杀掉 → 用户看到「服务端没被拉起」。
+- 关键不对称：UnityWebRequest 遵守 WinINET 系统代理**却不遵守 ProxyOverride 的 localhost / 127.\* 绕过项**，且没有公开的按请求禁用代理的 API；而 `Shutdown()` 用的 .NET `HttpWebRequest` 遵守绕过（无 shutdown 失败日志）——问题精确落在 UnityWebRequest 的代理处理。
+
+### 26.2 修复方案：本地回环请求统一走 HttpWebRequest + Proxy=null
+
+新增 `PetLocalHttp` 统一封装，客户端到本地服务端的**全部** HTTP 请求不再使用 UnityWebRequest：
+
+- `Assets\DesktopPet\PetLocalHttp.cs`（新增）：`Get` / `PostForm` / `PostJson` + `EncodeForm`（UTF-8 percent-encoding，与 WWWForm 等价）。内部 `HttpWebRequest` 且 **`Proxy = null` 强制直连**，`KeepAlive=false`、`AllowAutoRedirect=false`；阻塞请求放 `Task.Run` 线程池，协程每帧 `yield return null` 轮询完成状态，**完成回调仍在 Unity 主线程**，调用方无需考虑线程安全；超时语义沿用原值（Health 2s / GET 8s / POST 12s / Chat 由配置）。
+- 四个 UnityWebRequest 调用点全部替换、对外签名不变（UI/调用方零改动）：
+  - `PetServerProcess.Health` → `PetLocalHttp.Get`（健康检查不再被 502 骗到超时）；
+  - `PetSettingsService.Get/PostJson` → 内部改转发 `PetLocalHttp`（日志前缀 `Settings GET/POST failed` 保持）；
+  - `PetChatService.RemoteChatService.Routine` → `PetLocalHttp.PostForm`（WWWForm 改 `EncodeForm`）；
+  - `PetRuntime.PullProactive` → `PetLocalHttp.Get`。
+- `PetServerProcess.Shutdown` 的 `HttpWebRequest` 显式补 `Proxy = null`（原本靠系统绕过列表能工作，现在不依赖用户代理配置）。
+- 约定：**所有到本地服务端的请求一律走 `PetLocalHttp`，禁止再引入 UnityWebRequest**（PetLocalHttp.cs 头注释已写明）。
+
+### 26.3 改动文件与验证
+
+| 文件 | 改动 |
+| --- | --- |
+| `PetLocalHttp.cs` | 新增：本地回环 HTTP 封装（HttpWebRequest + Proxy=null，线程池 + 协程轮询，主线程回调） |
+| `PetSettingsService.cs` | `Get`/`PostJson` 内部改走 PetLocalHttp，签名与日志不变；删 UnityWebRequest using |
+| `PetServerProcess.cs` | `Health` 改走 PetLocalHttp；`Shutdown` 补 `Proxy=null`；删 using |
+| `PetChatService.cs` | `RemoteChatService.Routine` 改 `PostForm` + `EncodeForm`；删 using |
+| `PetRuntime.cs` | `PullProactive` 改走 PetLocalHttp；删 `UnityEngine.Networking` using |
+
+**验证**：编译 0 `error CS`、`Exiting batchmode successfully now!`（`verification\proxy_fix_compile.log`）；Win64 构建成功 `[DesktopPet] 构建完成`（`verification\proxy_fix_build.log`），产物 `Assembly-CSharp.dll` 时间戳已更新、内含 `PetLocalHttp`，`server\server.exe` 随包。待 GUI 实机确认：开系统代理状态下双击 exe，服务端正常拉起、对话可用。
