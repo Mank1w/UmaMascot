@@ -1,29 +1,40 @@
-# 工作区级仓库：只管交接文档、工作日志、名单与轻量源码。
-# 已有独立 git 仓库 / 大体积归档各自管理，避免重复入库。
+# 单一仓库：只版本化 Unity 客户端与 Python 服务端源码。
+# 生成目录、交接文档、本机归档与凭据不入库（文件保留在本机）。
 
-# 已有独立 .git 仓库（含上游历史）
-/UmaAIChat/
+# 非版本化范围：文档、日志、演示、归档、旧服务端、IDE 缓存
+/AGENTS.md
+/.workbuddy/
+/效果演示/
+/_upgrade_umaviewer.py
 /UmaAIChatServer/
-/backup/
-
-# 大体积参考归档与打包产物
 /UmaViewer/
-/UmaAIChatServerPy/build/
-/UmaAIChatServerPy/gpt-sovits/
-
-# 本机 IDE / 编辑器缓存
-.vs/
-.idea/
-*.csproj
-*.sln
-
-# 运行产物与临时文件
-*.log
-*.tmp
-*.pyc
-**/__pycache__/
+/backup/
+/.vs/
+/.idea/
+Thumbs.db
 .DS_Store
 
-# 含真实凭据，禁止入库（保留本机文件，只跟踪 .example 模板）
-/效果演示/api_key.md
+# Unity 生成目录与本机产物（源码与 Assets 正常跟踪）
+/UmaAIChat/[Ll]ibrary/
+/UmaAIChat/[Tt]emp/
+/UmaAIChat/[Oo]bj/
+/UmaAIChat/[Bb]uild/
+/UmaAIChat/[Bb]uilds/
+/UmaAIChat/[Ll]ogs/
+/UmaAIChat/[Mm]emoryCaptures/
+/UmaAIChat/.vs/
+/UmaAIChat/.idea/
+/UmaAIChat/*.csproj
+/UmaAIChat/*.sln
+/UmaAIChat/*.log
+/UmaAIChat/Ignore/
+/UmaAIChat/Screenshots/
+
+# Python 服务端打包产物、大体积依赖与真实凭据
+/UmaAIChatServerPy/build/
+/UmaAIChatServerPy/gpt-sovits/
 /UmaAIChatServerPy/server.toml
+**/__pycache__/
+*.pyc
+*.log
+*.tmp
