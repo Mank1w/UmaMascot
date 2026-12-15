@@ -34,11 +34,20 @@ def main() -> None:
         src = conda_bin / dll
         if src.exists():
             cmd += ["--add-binary", f"{src};."]
+    # sqlite3：记忆系统新增的 stdlib 依赖。PyInstaller 自动收集的 sqlite3.dll 与
+    # conda 的 _sqlite3.pyd 导出不匹配，启动报「DLL load failed while importing _sqlite3」；
+    # 在 copytree 后用 conda 版本强制覆盖（见下方）。
     cmd.append(str(ENTRY))
     print("[build] " + " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=str(ROOT), check=True)
     out = DIST / "server"
     shutil.copytree(tmp_dist / "server", out, dirs_exist_ok=True)
+    # 用 conda 的 sqlite3.dll 覆盖 PyInstaller 自动收集的小版本，保证 _sqlite3.pyd 可加载。
+    conda_sqlite = Path(sys.prefix) / "Library" / "bin" / "sqlite3.dll"
+    internal = out / "_internal"
+    if conda_sqlite.exists() and (internal / "sqlite3.dll").exists():
+        shutil.copyfile(conda_sqlite, internal / "sqlite3.dll")
+        print("[build] sqlite3.dll replaced with conda build", flush=True)
     shutil.copyfile(ROOT / "server.toml.example", out / "server.toml.example")
     target = out / "server.toml"
     if not target.exists():
