@@ -186,7 +186,10 @@ namespace DesktopPet
         private int _anchorRowId;
         private float _anchorInset;
         private bool _followBottom = true;
-        private bool _pendingDeferredBind;
+        private PetChatHistory _history;
+        private Text _measureProbe;
+        private float _chatHeight;
+        private float _chatScale;
         private float _chatWidth;
 
         public bool IsBuilt { get { return _root != null; } }
@@ -213,7 +216,7 @@ namespace DesktopPet
             return IsMenuOpen && RectTransformUtility.RectangleContainsScreenPoint(_menuRoot, screenPos, null);
         }
 
-        public void Build(PetConfigData cfg)
+        public void Build(PetConfigData cfg, PetChatHistory history = null)
         {
             _cfg = cfg;
 
@@ -240,6 +243,11 @@ namespace DesktopPet
             BuildLibraryPanel();
             BuildMemoryPanel();
             BuildToast();
+            _history = history ?? new PetChatHistory();
+            if (!_history.Load(item => _rows.Add(new MessageRow {
+                id = ++_rowSeq, fromUser = item.fromUser, text = item.text, tokenLabel = item.tokenLabel ?? ""
+            })))
+                PetLog.Write("Chat history: some entries could not be loaded.");
 
             _expandedW = cfg.PetExpandedWidth;
             _expandedH = cfg.PetExpandedHeight;
@@ -262,7 +270,6 @@ namespace DesktopPet
                 _layoutH = Screen.height;
                 ApplyScale();
                 ApplyLayout();
-                RemeasureAllRows();
             }
 
             // 回车发送。InputField 单行模式会自行消费 Enter 并失焦，因此不能只依赖当前 isFocused：
@@ -453,16 +460,19 @@ namespace DesktopPet
         {
             float containerW = _chatWidth > 10f ? _chatWidth : 480f;
             float maxW = Mathf.Max(160f, containerW * 0.74f);
-            // 测量用一个临时文本，避免为每条历史常驻 Text 对象。
-            // 固定锚点使 sizeDelta.x 精确等于可用文本宽度（stretch 锚点下会被父宽叠加）。
-            var probe = PetTheme.Label(_content, "Measure", text, 20, PetTheme.TextMain, TextAnchor.UpperLeft);
-            probe.rectTransform.anchorMin = new Vector2(0f, 1f);
-            probe.rectTransform.anchorMax = new Vector2(0f, 1f);
-            probe.rectTransform.pivot = new Vector2(0f, 1f);
+            // 重载整个聊天记录时也只创建一个测量对象。
+            if (_measureProbe == null)
+            {
+                _measureProbe = PetTheme.Label(_content, "Measure", "", 20, PetTheme.TextMain, TextAnchor.UpperLeft);
+                _measureProbe.rectTransform.anchorMin = _measureProbe.rectTransform.anchorMax = new Vector2(0f, 1f);
+                _measureProbe.canvasRenderer.SetAlpha(0f);
+            }
+            var probe = _measureProbe;
+            probe.text = text;
             probe.rectTransform.sizeDelta = new Vector2(maxW - 28f, 0f);
             float w = Mathf.Clamp(probe.preferredWidth + 28f, 80f, maxW);
             float h = Mathf.Max(46f, probe.preferredHeight + 24f);
-            Destroy(probe.gameObject);
+            probe.text = "";
             float rowH = h + 12f + (string.IsNullOrEmpty(tokenLabel) ? 0f : TokenLineHeight);
             return new Vector2(w, rowH);
         }
@@ -471,7 +481,10 @@ namespace DesktopPet
         public int AppendMessage(bool fromUser, string text, string tokenLabel = "")
         {
             if (_content == null || string.IsNullOrEmpty(text)) return 0;
+            EnsureChatLayout();
             CaptureChatAnchor();
+            if (!_history.Append(fromUser, text, tokenLabel))
+                ShowToast("聊天记录保存失败，本条仅在本次运行中显示");
 
             int id = ++_rowSeq;
             float top = ContentHeight();
@@ -505,7 +518,7 @@ namespace DesktopPet
                 r.height += TokenLineHeight;
                 ReflowFrom(i);
                 RestoreChatAnchor();
-                BindVisibleRows();
+                BindVisibleRows(true);
                 return;
             }
         }
@@ -548,7 +561,7 @@ namespace DesktopPet
 
         private void CaptureChatAnchor()
         {
-            if (_content == null) return;
+            if (_content == null || !_chatOpen || Suspended || _chatWidth <= 10f) return;
             float offset = Mathf.Clamp(_content.anchoredPosition.y, 0f, MaxOffset());
             _followBottom = (MaxOffset() - offset) <= 24f;
             if (_followBottom)
@@ -565,12 +578,14 @@ namespace DesktopPet
 
         private MessageRow FindRowAtOffset(float offset)
         {
-            for (int i = 0; i < _rows.Count; i++)
+            int lo = 0, hi = _rows.Count;
+            while (lo < hi)
             {
-                var r = _rows[i];
-                if (offset < r.top + r.height) return r;
+                int mid = (lo + hi) / 2;
+                if (_rows[mid].top + _rows[mid].height <= offset) lo = mid + 1;
+                else hi = mid;
             }
-            return null;
+            return lo < _rows.Count ? _rows[lo] : null;
         }
 
         private void RestoreChatAnchor()
@@ -581,25 +596,17 @@ namespace DesktopPet
                 _content.anchoredPosition = new Vector2(_content.anchoredPosition.x, MaxOffset());
                 return;
             }
-            float target = 0f;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                if (_rows[i].id == _anchorRowId)
-                {
-                    target = _rows[i].top + _anchorInset;
-                    break;
-                }
-            }
+            var row = _anchorRowId > 0 ? _rows[_anchorRowId - 1] : null;
+            float target = row == null ? 0f : row.top + Mathf.Clamp(_anchorInset, 0f, row.height - 1f);
             _content.anchoredPosition = new Vector2(
                 _content.anchoredPosition.x, Mathf.Clamp(target, 0f, MaxOffset()));
         }
 
         private void OnChatScroll()
         {
-            if (_content == null || _scaler == null) return;
-            // 用户手动滚动即接管：距底 <=24 视为跟底，否则保留锚点。
-            float offset = Mathf.Clamp(_content.anchoredPosition.y, 0f, MaxOffset());
-            _followBottom = (MaxOffset() - offset) <= 24f;
+            if (!_chatOpen || Suspended || _content == null || _scaler == null) return;
+            if (EnsureChatLayout()) return;
+            CaptureChatAnchor();
             BindVisibleRows();
         }
 
@@ -653,17 +660,9 @@ namespace DesktopPet
             view.go.SetActive(true);
         }
 
-        private void BindVisibleRows()
+        private void BindVisibleRows(bool force = false)
         {
-            if (_content == null || _scroll == null || _scaler == null) return;
-            float vw = _scroll.viewport.rect.width;
-            if (vw <= 10f)
-            {
-                // 首帧布局宽度无效，延迟到下一帧再绑定。
-                _pendingDeferredBind = true;
-                return;
-            }
-            _chatWidth = vw;
+            if (!_chatOpen || _content == null || _scroll == null || _chatWidth <= 10f) return;
             float offset = Mathf.Clamp(_content.anchoredPosition.y, 0f, MaxOffset());
             float vh = ViewportHeight();
             float top = offset - 2f * 60f;
@@ -703,20 +702,30 @@ namespace DesktopPet
             // 绑定新可见行。
             foreach (var id in needed)
             {
-                if (_rowViews.Exists(v => v.boundId == id)) continue;
-                var row = _rows.Find(r => r.id == id);
-                if (row == null) continue;
+                var existing = _rowViews.Find(v => v.boundId == id);
+                var row = _rows[id - 1];
+                if (existing != null)
+                {
+                    if (force) BindRowView(existing, row);
+                    continue;
+                }
                 var view = _rowViewPool.Count > 0 ? _rowViewPool.Pop() : CreateRowView();
                 BindRowView(view, row);
                 _rowViews.Add(view);
             }
         }
 
-        /// <summary>视口宽度 / 缩放变化时按新宽度统一重测全部行高并重排（§3.1）。</summary>
-        private void RemeasureAllRows()
+        // 仅在可见且尺寸有效时测量。首页恢复与窗口切换都使用上一次有效的滚动锚点。
+        private bool EnsureChatLayout()
         {
-            if (_content == null || _rows.Count == 0) return;
-            CaptureChatAnchor();
+            if (!_chatOpen || Suspended || _scroll == null) return false;
+            var rect = _scroll.viewport.rect;
+            if (rect.width <= 10f || rect.height <= 0f) return false;
+            float scale = _scaler.scaleFactor;
+            if (_chatWidth == rect.width && _chatHeight == rect.height && _chatScale == scale) return false;
+            _chatWidth = rect.width;
+            _chatHeight = rect.height;
+            _chatScale = scale;
             float y = 0f;
             for (int i = 0; i < _rows.Count; i++)
             {
@@ -729,16 +738,13 @@ namespace DesktopPet
             }
             ApplyContentHeight();
             RestoreChatAnchor();
-            BindVisibleRows();
+            BindVisibleRows(true);
+            return true;
         }
 
         private void LateUpdate()
         {
-            if (_pendingDeferredBind)
-            {
-                _pendingDeferredBind = false;
-                if (IsChatOpen) BindVisibleRows();
-            }
+            EnsureChatLayout();
         }
 
         public void SetThinking(bool on)
@@ -784,6 +790,7 @@ namespace DesktopPet
         /// <summary>角色切换 / 重入时废弃在途请求：递增序号使旧回调失效并结束等待态。</summary>
         public int CancelPending()
         {
+            SetThinking(false);
             _requestSerial++;
             _waitingReply = false;
             return _requestSerial;
@@ -800,11 +807,14 @@ namespace DesktopPet
             _chatOpen = true;
             if (_chatRoot != null) _chatRoot.gameObject.SetActive(true);
             HideBubble();
+            EnsureChatLayout();
+            RestoreChatAnchor();
             BindVisibleRows();
         }
 
         public void CloseChat()
         {
+            CaptureChatAnchor();
             _chatOpen = false;
             if (_chatRoot != null) _chatRoot.gameObject.SetActive(false);
         }
@@ -1215,11 +1225,12 @@ namespace DesktopPet
             _sy += 40;
         }
 
-        private void SLabel(string text, int size, Color color, float h = 26)
+        private Text SLabel(string text, int size, Color color, float h = 26)
         {
             var t = PetTheme.Label(_settingsContent, "L", text, size, color);
             SetRow(t.rectTransform, 0, 480, h, _sy);
             _sy += h;
+            return t;
         }
 
         private void InputRow(string key, string hint, string value)
@@ -1400,7 +1411,7 @@ namespace DesktopPet
             Section("记忆系统");
             bool memOn = _memoryView != null && _memoryView.settings != null && _memoryView.settings.enabled;
             int memCount = _memoryView != null ? _memoryView.count : 0;
-            SLabel("已保存 " + memCount + " / 99 条记忆，保存在本机", 14, PetTheme.TextHint);
+            _memorySummary = SLabel("已保存 " + memCount + " / 99 条记忆，保存在本机", 14, PetTheme.TextHint);
             ButtonAt("OpenMemory", "管理记忆", 0, 140, _sy,
                 memOn ? PetTheme.UserBubble : PetTheme.InputBg, OpenMemoryPanel);
             _sy += 42;
@@ -1634,15 +1645,7 @@ namespace DesktopPet
         public void RefreshSettings()
         {
             string url = ApiBase();
-            // 记忆列表单独读取：本地桩模式跳过（无远程记忆接口）。
-            if (_cfg != null && _cfg.EnableRemoteChat)
-                StartCoroutine(PetSettingsService.Get(url + "/v1/memory", text =>
-                {
-                    var view = JsonUtility.FromJson<MemoryView>(text);
-                    if (view != null) _memoryView = view;
-                    if (IsSettingsPanelOpen) BuildSettingsContent();
-                    if (IsMemoryPanelOpen) BuildMemoryRows();
-                }, err => { }));
+            RefreshMemory();
             StartCoroutine(PetSettingsService.Get(url + "/v1/config", text =>
             {
                 _serverConfig = JsonUtility.FromJson<ServerConfigData>(text);
@@ -1864,7 +1867,10 @@ namespace DesktopPet
         }
 
         // ---------------------------------------------------------------- 记忆管理面板（§7.2）
-        private const int MemoryRowHeight = 74;
+        private Button _memoryAdd;
+        private string _confirmMemoryId;
+        private float _confirmUntil;
+        private Text _memorySummary;
 
         private bool IsMemoryPanelOpen { get { return _memoryPanel != null && _memoryPanel.gameObject.activeSelf; } }
 
@@ -1910,7 +1916,7 @@ namespace DesktopPet
             PetTheme.Place(ttlBtn.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
                 new Vector2(120, 34), new Vector2(184, -266));
             _memoryTtlLabel = ttlBtn.GetComponentInChildren<Text>();
-            var addBtn = PetTheme.Button(_memoryPanel, "MemAdd", "添加", PetTheme.UserBubble,
+            var addBtn = _memoryAdd = PetTheme.Button(_memoryPanel, "MemAdd", "添加", PetTheme.UserBubble,
                 PetTheme.TextMain, 15, AddMemory);
             PetTheme.Place(addBtn.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
                 new Vector2(90, 34), new Vector2(412, -266));
@@ -1944,7 +1950,7 @@ namespace DesktopPet
             _memoryScroll.content = _memoryContent;
 
             var back = PetTheme.Button(_memoryPanel, "MemBack", "返回设置", PetTheme.UserBubble,
-                PetTheme.TextMain, 15, () => { CloseMemoryPanel(); OpenSettingsPanel(); });
+                PetTheme.TextMain, 15, () => { CloseMemoryPanel(); _settingsPanel.gameObject.SetActive(true); });
             PetTheme.Place(back.GetComponent<RectTransform>(), new Vector2(0f, 0f), new Vector2(0f, 0f),
                 new Vector2(140, 36), new Vector2(18, 16));
             _memoryPanel.gameObject.SetActive(false);
@@ -1972,16 +1978,19 @@ namespace DesktopPet
                 ShowToast("本地桩模式不支持远程记忆管理");
                 return;
             }
-            CloseSettingsPanel();
             CloseLibraryPanel();
             _settingsScrollBeforeMemory = _settingsScroll != null ? _settingsScroll.verticalNormalizedPosition : 0f;
+            CloseSettingsPanel();
             _memoryPanel.gameObject.SetActive(true);
+            BuildMemoryRows();
             RefreshMemory();
         }
 
         public void CloseMemoryPanel()
         {
-            if (_memoryPanel != null) _memoryPanel.gameObject.SetActive(false);
+            if (!IsMemoryPanelOpen) return;
+            _confirmMemoryId = null;
+            _memoryPanel.gameObject.SetActive(false);
             if (_settingsScroll != null) _settingsScroll.verticalNormalizedPosition = _settingsScrollBeforeMemory;
         }
 
@@ -1993,34 +2002,37 @@ namespace DesktopPet
             {
                 if (serial != _memoryRequestSerial) return;
                 var view = JsonUtility.FromJson<MemoryView>(text);
-                if (view == null || !view.ok) return;
+                if (view == null || !view.ok || view.settings == null)
+                {
+                    if (IsMemoryPanelOpen) ShowToast("记忆库暂不可用");
+                    return;
+                }
                 _memoryView = view;
+                if (_memorySummary != null) _memorySummary.text = "已保存 " + view.count + " / 99 条记忆，保存在本机";
                 if (IsMemoryPanelOpen) BuildMemoryRows();
-            }, err => ShowToast("读取记忆失败")));
+            }, err => { if (serial == _memoryRequestSerial && IsMemoryPanelOpen) ShowToast("读取记忆失败"); }));
         }
 
         private void ToggleMemorySetting(string field)
         {
-            if (_memoryView == null || _memoryView.settings == null) return;
+            if (_memoryBusy || _memoryView == null || _memoryView.settings == null) return;
             bool current;
             if (field == "enabled") current = _memoryView.settings.enabled;
             else if (field == "auto_chat") current = _memoryView.settings.auto_chat;
             else current = _memoryView.settings.auto_screen;
             bool next = !current;
-            // 单字段 DTO：只序列化被改的一项，避免另两项被写成 false。
-            var dto = new MemoryTogglePayload();
-            if (field == "enabled") dto.enabled = next;
-            else if (field == "auto_chat") dto.auto_chat = next;
-            else dto.auto_screen = next;
+            _memoryBusy = true;
+            ++_memoryRequestSerial;
             StartCoroutine(PetSettingsService.PostJson(ApiBase() + "/v1/config/memory",
-                JsonUtility.ToJson(dto), ok =>
+                PetSettingsService.MemoryToggleJson(field, next), ok =>
                 {
+                    _memoryBusy = false;
                     var ack = JsonUtility.FromJson<MemoryAck>(ok);
                     if (ack == null || !ack.ok) { ShowToast("开关保存失败"); return; }
                     if (ack.settings != null) _memoryView.settings = ack.settings;
-                    BuildMemoryRows();
-                    if (IsSettingsPanelOpen) BuildSettingsContent();
-                }, err => ShowToast("开关保存失败")));
+                    if (IsMemoryPanelOpen) BuildMemoryRows();
+                    RefreshMemory();
+                }, err => { _memoryBusy = false; ShowToast("开关保存失败"); }));
         }
 
         private void ToggleMemoryScope()
@@ -2055,7 +2067,7 @@ namespace DesktopPet
 
         private void AddMemory()
         {
-            if (_memoryBusy) return;
+            if (_memoryBusy || _memoryView?.settings?.enabled != true) return;
             string text = _memoryInput != null ? _memoryInput.text.Trim() : "";
             // 以 Unicode 码点计数，避免拆开表情符号。
             int cp = 0;
@@ -2083,7 +2095,7 @@ namespace DesktopPet
                         ShowToast(ack != null && !string.IsNullOrEmpty(ack.message) ? ack.message : "添加失败");
                         return; // 失败保留输入
                     }
-                    if (_memoryInput != null) _memoryInput.text = "";
+                    if (_memoryInput != null && _memoryInput.text.Trim() == text) _memoryInput.text = "";
                     ShowToast(ack.result == "duplicate" ? "已存在相同记忆"
                         : (ack.result == "promoted" ? "已提升为手动记忆" : "已添加"));
                     RefreshMemory();
@@ -2115,7 +2127,8 @@ namespace DesktopPet
                 child.gameObject.SetActive(false);
                 Destroy(child.gameObject);
             }
-            if (_memoryView == null) return;
+            _memoryAdd.interactable = _memoryView?.settings?.enabled == true;
+            if (_memoryView?.settings == null) return;
             if (_memoryCountLabel != null)
                 _memoryCountLabel.text = _memoryView.count + " / " + (_memoryView.limit > 0 ? _memoryView.limit : 99);
             bool memOn = _memoryView.settings != null && _memoryView.settings.enabled;
@@ -2125,7 +2138,10 @@ namespace DesktopPet
                 bool on = kv.Key == "enabled" ? memOn
                     : (kv.Key == "auto_chat" ? _memoryView.settings.auto_chat : _memoryView.settings.auto_screen);
                 if (img != null) img.color = on ? PetTheme.UserBubble : PetTheme.InputBg;
-                kv.Value.interactable = memOn;
+                kv.Value.interactable = kv.Key == "enabled" || memOn;
+                string name = kv.Key == "enabled" ? "使用长期记忆" :
+                    (kv.Key == "auto_chat" ? "从对话自动提取" : "从屏幕自动提取");
+                kv.Value.GetComponentInChildren<Text>().text = name + (on ? " · 开" : " · 关");
             }
             if (_memoryHint != null)
             {
@@ -2158,14 +2174,16 @@ namespace DesktopPet
                 var text = PetTheme.Label(_memoryContent, "Text", it.text, 14, PetTheme.TextMain);
                 SetRow(text.rectTransform, 0, 400, 44, y);
                 text.alignment = TextAnchor.UpperLeft;
+                float textH = Mathf.Max(44f, Mathf.Ceil(text.preferredHeight) + 4f);
+                SetRow(text.rectTransform, 0, 400, textH, y);
                 string meta = FormatMemoryMeta(it);
                 var metaLabel = PetTheme.Label(_memoryContent, "Meta", meta, 12, PetTheme.TextHint);
-                SetRow(metaLabel.rectTransform, 0, 400, 20, y + 44);
+                SetRow(metaLabel.rectTransform, 0, 400, 20, y + textH);
                 var del = PetTheme.Button(_memoryContent, "Del", "删除", PetTheme.InputBg,
                     PetTheme.TextMain, 13, () => ConfirmDeleteMemory(captured));
                 PetTheme.Place(del.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
                     new Vector2(56, 30), new Vector2(410, -(y + 8)));
-                y += MemoryRowHeight;
+                y += textH + 30f;
             }
             _memoryContent.sizeDelta = new Vector2(0, Mathf.Max(y, 60));
         }
@@ -2185,7 +2203,15 @@ namespace DesktopPet
 
         private void ConfirmDeleteMemory(string id)
         {
-            DeleteMemory(id);
+            if (_confirmMemoryId == id && Time.unscaledTime <= _confirmUntil)
+            {
+                _confirmMemoryId = null;
+                DeleteMemory(id);
+                return;
+            }
+            _confirmMemoryId = id;
+            _confirmUntil = Time.unscaledTime + 5f;
+            ShowToast("5 秒内再次点击删除以确认。已显示的聊天记录会保留。");
         }
 
         private void BuildCharaPanel()
@@ -2494,6 +2520,7 @@ namespace DesktopPet
                 float panelH = Mathf.Clamp(700f, 300f, h - 48f);
                 if (_settingsPanel != null) _settingsPanel.sizeDelta = new Vector2(520f, panelH);
                 if (_charaPanel != null) _charaPanel.sizeDelta = new Vector2(520f, panelH);
+                if (_memoryPanel != null) _memoryPanel.sizeDelta = new Vector2(520f, panelH);
                 if (_libraryPanel != null) _libraryPanel.sizeDelta = new Vector2(520f, panelH);
                 return;
             }

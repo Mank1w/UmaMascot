@@ -104,21 +104,15 @@ namespace DesktopPet
         public string scope;
         public string text;
         public int ttl_days;
-        public string id; // 删除时复用同一个类；添加时忽略
     }
 
     [Serializable]
     public class MemoryDeletePayload { public string id; }
 
-    /// <summary>/v1/config/memory 单字段开关：避免局部提交把另两项序列化为 false。</summary>
     [Serializable]
-    public class MemoryTogglePayload
-    {
-        public bool enabled;
-        public bool auto_chat;
-        public bool auto_screen;
-        public bool HasField;
-    }
+    public class ChatExtractionPayload { public bool auto_chat; }
+    [Serializable]
+    public class ScreenExtractionPayload { public bool auto_screen; }
 
     [Serializable]
     public class MemoryAck
@@ -203,6 +197,18 @@ namespace DesktopPet
     /// 内部统一走 PetLocalHttp（HttpWebRequest + Proxy=null），不受系统代理影响。</summary>
     public static class PetSettingsService
     {
+        // JsonUtility 会把 DTO 中未赋值的 bool 也写为 false，必须只声明当前字段。
+        public static string MemoryToggleJson(string field, bool value)
+        {
+            switch (field)
+            {
+                case "enabled": return JsonUtility.ToJson(new TogglePayload { enabled = value });
+                case "auto_chat": return JsonUtility.ToJson(new ChatExtractionPayload { auto_chat = value });
+                case "auto_screen": return JsonUtility.ToJson(new ScreenExtractionPayload { auto_screen = value });
+                default: throw new ArgumentOutOfRangeException(nameof(field));
+            }
+        }
+
         public static string ServiceBase(string chatEndpoint)
         {
             if (string.IsNullOrEmpty(chatEndpoint)) return "http://127.0.0.1:32679";
