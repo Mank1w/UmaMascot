@@ -111,6 +111,8 @@ public class UmaViewerMain : MonoBehaviour
 
 
 
+        // P0 uses the local desktop roster and must not wait for online translations.
+#if !PET_DUAL_P0
         // Online English names take priority. LocalizeEn remains the offline fallback.
         loadingUI.LoadingProgressChange(
             loadingStep++,
@@ -146,6 +148,7 @@ public class UmaViewerMain : MonoBehaviour
             });
         }
 
+#endif
         if (Config.Instance.WorkMode == WorkMode.Standalone)
         {
             var umaIcons = UmaCharaData.Select(item => AbList.TryGetValue($"chara/chr{item["id"]}/chr_icon_{item["id"]}", out UmaDatabaseEntry entry) ? entry : null).Where(entry => entry != null);

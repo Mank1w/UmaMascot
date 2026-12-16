@@ -50,7 +50,11 @@ namespace DesktopPet
             if (UnityEngine.Object.FindObjectOfType<PetRuntime>() != null) return;
             var go = new GameObject("[DesktopPet]");
             UnityEngine.Object.DontDestroyOnLoad(go);
+#if PET_DUAL_P0
+            go.AddComponent<PetDualPrototype>();
+#else
             go.AddComponent<PetRuntime>();
+#endif
         }
     }
 
@@ -216,7 +220,7 @@ namespace DesktopPet
 
         // ---------------------------------------------------------------- 初始化
 
-        private void HideLegacyUI()
+        internal static void HideLegacyUI()
         {
             foreach (var c in Resources.FindObjectsOfTypeAll<Canvas>())
             {
@@ -226,7 +230,7 @@ namespace DesktopPet
             if (ground != null) ground.SetActive(false);
         }
 
-        private void DisableCameraExtras()
+        internal static void DisableCameraExtras()
         {
             var cam = Camera.main;
             if (cam == null) return;
@@ -975,7 +979,7 @@ namespace DesktopPet
             var chara = main.Characters.FirstOrDefault(c => c.Id == _cfg.CharaId)
                         ?? new CharaEntry { Id = _cfg.CharaId };
             if (string.IsNullOrEmpty(chara.Name)) chara.Name = _charaInfo.DisplayName;
-            var preload = BuildPreloadList(main, chara, mini);
+            var preload = BuildPreloadList(main, chara, mini, _currentCostumeId);
             PetLog.Write("Preload: mini=" + mini + ", entries=" + preload.Count +
                          ", shaderList=" + (builder.ShaderList != null ? builder.ShaderList.Count : 0));
 
@@ -1031,14 +1035,14 @@ namespace DesktopPet
             }
         }
 
-        private List<UmaDatabaseEntry> BuildPreloadList(UmaViewerMain main, CharaEntry chara, bool mini)
+        internal static List<UmaDatabaseEntry> BuildPreloadList(UmaViewerMain main, CharaEntry chara, bool mini, string costumeId)
         {
             var list = new List<UmaDatabaseEntry>();
             int id = chara.Id;
 
             if (mini)
             {
-                string cid = _currentCostumeId;
+                string cid = costumeId;
                 AddByPrefix(list, main.AbChara, $"3d/chara/mini/body/mbdy{id}_{cid}/");
                 AddByPrefix(list, main.AbChara, $"3d/chara/mini/head/mchr{id}_{cid}/");
                 if (cid != "00")

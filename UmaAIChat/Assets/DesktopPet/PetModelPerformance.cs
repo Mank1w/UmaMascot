@@ -78,8 +78,21 @@ namespace DesktopPet
             if (_faceCo != null) { StopCoroutine(_faceCo); _faceCo = null; }
         }
 
-        private static UmaContainerCharacter Container()
+        private bool _instanceBound;
+        private UmaContainerCharacter _instance;
+
+        public void Bind(UmaContainerCharacter instance)
         {
+            StopAllCoroutines();
+            _restoreCo = _faceCo = null;
+            _instanceBound = true;
+            _instance = instance;
+        }
+
+        private UmaContainerCharacter Container()
+        {
+            // 即使目标已销毁也不能把动作发给另一位角色。
+            if (_instanceBound) return _instance;
             var builder = UmaViewerBuilder.Instance;
             return builder != null ? builder.CurrentUMAContainer : null;
         }

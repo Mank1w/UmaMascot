@@ -19,8 +19,19 @@ namespace DesktopPet.Editor
         [MenuItem("DesktopPet/Build Win64")]
         public static void BuildWin64()
         {
+            Build(OutputRelative, false);
+        }
+
+        [MenuItem("DesktopPet/Build Dual Pet P0")]
+        public static void BuildDualPet()
+        {
+            Build("Builds/Win64/DualPet/UmaDualPet.exe", true);
+        }
+
+        private static void Build(string relative, bool dual)
+        {
             var root = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
-            var output = Path.Combine(root, OutputRelative);
+            var output = Path.Combine(root, relative);
             Directory.CreateDirectory(Path.GetDirectoryName(output));
 
             var options = new BuildPlayerOptions
@@ -28,6 +39,7 @@ namespace DesktopPet.Editor
                 scenes = EditorBuildSettingsScene.GetActiveSceneList(EditorBuildSettings.scenes),
                 locationPathName = output,
                 target = BuildTarget.StandaloneWindows64,
+                extraScriptingDefines = dual ? new[] { "PET_DUAL_P0" } : Array.Empty<string>(),
                 options = BuildOptions.None
             };
 
