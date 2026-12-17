@@ -1,53 +1,94 @@
-UmaAIChat
----
+# UmaMasCot
 
-[中文文档在此](https://github.com/KLXLjun/UmaAIChat/blob/master/README-zh.md)
+[简体中文](README-zh.md) | English
 
-This project is based on [UmaViewer](https://github.com/katboi01/UmaViewer). Thanks to the developers of [UmaViewer](https://github.com/katboi01/UmaViewer)!
+UmaMasCot is a secondary development built on top of [UmaAIChat](https://github.com/KLXLjun/UmaAIChat), which itself is based on [UmaViewer](https://github.com/katboi01/UmaViewer). Thanks to their developers and contributors — this project would not exist without their work.
 
-Additional libraries used: [UniWindowController](https://github.com/kirurobo/UniWindowController), [UnityWav](https://github.com/deadlyfingers/UnityWav). Thanks to their developers!
+Additional third-party libraries: [UniWindowController](https://github.com/kirurobo/UniWindowController) and [UnityWav](https://github.com/deadlyfingers/UnityWav). Thanks to their authors as well.
 
-Unity application that makes it easy to view assets from Uma Musume: Pretty Derby.
+UmaMasCot renders 3D Uma Musume models (loaded from your local game data) as an interactive **desktop pet** or a full **model viewer**, and lets you talk to them through an OpenAI-compatible LLM. A bundled Python (FastAPI) server handles prompt assembly, memory, screen perception and TTS, so a single self-contained build folder is all you need at runtime.
 
-Furthermore, you can engage in dialogue with the Umamusume. The features available and planned for development in this application are detailed in the to-do list at the bottom.
+### Highlights
 
-### Requirements/Installation
-- For Users:
-1. [Uma Musume: Pretty Derby DMM](https://dmg.umamusume.jp/) with full data download is required to run the viewer.
-1. Confirm your file listing in C:\\Users\\*you*\AppData\LocalLow\Cygames\umamusume\ looks like this:
-   * umamusume\
-     * **meta**
-     * master\
-       * **master.mdb**
-     * dat\
-       - 2A\\...
-       - 2B\\...
-       - ...\\...
-1. Download my other repository [UmaAIChatServer](https://github.com/KLXLjun/UmaAIChatServer) and configure it according to the usage instructions in the  readme.
-1. Download the most recent UmaViewer.zip file from [Releases](https://github.com/katboi01/UmaViewer/releases/) tab.
-1. Extract the archive anywhere, can be extracted over previous version.
-1. Run the UmaViewer.exe
+- **Desktop pet** — transparent, borderless, always-on-top and draggable; right-click menu; autonomous walking / running with a "wander" toggle; minimize to system tray and start with Windows.
+- **Viewer mode** — full-screen or fixed 1280×800 window, model zoom, costume / animation swapping, screenshots and GIF recording (inherited from UmaViewer).
+- **AI chat** — OpenAI-compatible endpoints, editable persona and custom settings, per-character default personas (145 characters), chat history with token usage and timestamps.
+- **Emotion-driven motion** — LLM tags drive actions and expressions; searchable library of 3,103 actions / 115 expressions, up to 12 enabled per category.
+- **Memory & perception** — long/short-term memory, optional screen awareness with proactive speech and a privacy blacklist (off by default).
+- **Optional TTS** — GPT-SoVITS integration, disabled by default.
 
-------------
+### Requirements / Installation (end users)
 
-- For Developers/Contributors
-1. [Unity Hub](https://unity3d.com/get-unity/download) with [Unity Engine Version 2022.3.56f1](unityhub://2022.3.56f1/dd0c98481d00) is recommended. It should be possible to run it on newer 2022.3.X versions.
-1. Clone or download and extract this repository.
-1. Import and Open the project in Unity Hub, missing files should be automatically repaired.
-1. Open the Assets/Scenes/Version2 scene.
-   - note: If there are errors in the console, [JSON .NET For Unity](https://assetstore.unity.com/packages/tools/input-management/json-net-for-unity-11347) may be required
+1. Install your region's version of **Uma Musume: Pretty Derby** and download **all** game data with the in-game **Download All** button. The bundled UmaViewer supports:
 
-### To-do list
+   | Version | Supported |
+   | ------- | --------- |
+   | JP (DMM) | ✓ |
+   | JP (Steam) | ✓ |
+   | KR | ✓ |
+   | Global (EN) | ✓ |
 
-||||
-| ------------ | ------------ | ------------ |
-| ✓ - Working | / - Incomplete  | x - Unsupported  |
+2. Depending on the version and how it was installed, the game data can live in **different places**:
 
-|||
-| ------------ | ------------ |
-| Support for additional Umamusume. | /  |
-| Recognize emotions based on questions and answers and change the Umamusume actions and expressions (customizable actions and expressions) | ✓  |
-| Customizable prompt | / |
-| Tutorial on customizing actions and expressions | / |
-| Better interface layout and interaction | x |
-| Can be used as a computer desktop pet | / |
+   - **DMM / Steam, older installs:** `C:\Users\<you>\AppData\LocalLow\Cygames\umamusume(?)\`
+   - **DMM / Steam, newer installs:** `...\<Umamusume install dir>\Umamusume_Data\Persistent(?)\`
+
+   Either way, the target folder should contain:
+
+   ```text
+   <data folder>\
+   ├── meta
+   ├── master\
+   │   └── master.mdb
+   └── dat\
+       ├── 2A\...
+       ├── 2B\...
+       └── ...\...
+   ```
+
+   The data folder is set by the `MainPath` field in `Config.json` (next to the executable, or `UmaAIChat/Config.json` in the editor), which defaults to the DMM `LocalLow\Cygames\umamusume` path. For a Steam / newer install or Global client, edit `MainPath` to point at the folder above and restart.
+
+   > **Global / KR users:** region and work-mode switches are **not** exposed in UmaMasCot's own Settings page (those dropdowns belong to the original UmaViewer UI). Set them in `Config.json`: `Region` = `0` for Global, `1` for Japan; keep `WorkMode` = `0` (Default). Changes take effect after a restart.
+
+3. Grab a release build, or use `Builds/Win64/DesktopPet/`. The Python server is bundled under `server/` (`server.exe` + `_internal`), so no separate server setup is required.
+4. Run `UmaDesktopPet.exe`. Right-click the pet to open the menu; switch to Viewer mode from there.
+5. Open Settings → LLM, fill in the API URL / key / model, then start chatting. Configuration is saved to `server.toml` next to the server.
+
+### For developers / contributors
+
+1. [Unity Hub](https://unity3d.com/get-unity/download) with **Unity 2022.3.62f3c1** (see `UmaAIChat/ProjectSettings/ProjectVersion.txt`); newer 2022.3.x versions should also work.
+2. Open `UmaAIChat/` as the Unity project, then open the `Assets/Scenes/Version2` scene and press Play.
+   - If the console reports errors, [JSON .NET For Unity](https://assetstore.unity.com/packages/tools/input-management/json-net-for-unity-11347) may be required.
+3. The Python server lives in `UmaAIChatServerPy/` (conda env `backend`): `pip install -r requirements.txt`, copy `server.toml.example` to `server.toml` and fill in your credentials, then run `python entry.py` (or use the packaged `server.exe`).
+4. Build scripts are under `UmaAIChatServerPy/scripts/` — `build_server.py` (PyInstaller onedir → `UmaAIChat/Builds/Win64/DesktopPet/server`), plus the persona and performance library builders.
+   - `init_server_config.py` generates a local `server.toml` from a key file. Pass your own key file with `--key-file PATH`; no key file is bundled.
+5. **Local server path settings:** a release build always uses the bundled `server/server.exe` and ignores these. For a development build without that bundled server, `pet_config.json` carries `ServerExecutable` (left blank — set it to *your* Python interpreter), `ServerWorkDir` (`../UmaAIChatServerPy`, relative to the app's data folder parent — the project folder in the editor) and `ServerArgs` (`server/main.py --config server.toml`, relative to the work dir). Fill in the interpreter for your own machine; none is hardcoded.
+
+> **Directory names:** the project is named **UmaMasCot** (outer folder, previously `UmaAIChat`). Cross-directory tooling resolves paths relative to itself, so only the inner folder names (`UmaAIChat`, `UmaAIChatServerPy`) must stay unchanged — the outer folder can be renamed freely.
+
+### Repository layout
+
+| Path | Purpose |
+| ---- | ------- |
+| `UmaAIChat/` | Unity client (UmaViewer-based) and built Windows app |
+| `UmaAIChatServerPy/` | Python FastAPI server and build scripts |
+| `AGENTS.md` | In-depth handover notes (Chinese) |
+
+### Feature status
+
+| ✓ Working | / Incomplete | x Unsupported |
+| -------- | ------------ | ------------- |
+
+| Feature | Status |
+| ------- | ------ |
+| Viewing character models / animations / chibi models | ✓ |
+| Swapping costumes and animations between characters | ✓ |
+| Desktop pet (transparent window, tray, startup, autonomous walking) | ✓ |
+| AI dialogue with OpenAI-compatible LLMs | ✓ |
+| Customizable prompts / personas / per-character defaults | ✓ |
+| Emotion recognition driving actions and expressions | ✓ |
+| Customizable actions and expressions (searchable library) | ✓ |
+| Memory, screen perception and proactive speech | ✓ |
+| Better interface layout and interaction | ✓ |
+| Support for additional Uma Musume | / |
+| GPT-SoVITS text-to-speech | / |

@@ -415,7 +415,8 @@ namespace DesktopPet.Editor
         {
             Say("");
             Say(Failures.Count == 0 ? "RESULT: PASS" : "RESULT: FAIL (" + Failures.Count + " 项未通过)");
-            var path = "D:/UmaAIChat/UmaAIChat/UmaViewer_docs/verification/persona_scroll_check.log";
+            var path = System.IO.Path.GetFullPath(System.IO.Path.Combine(Application.dataPath, "..",
+                "UmaViewer_docs", "verification", "persona_scroll_check.log"));
             try
             {
                 System.IO.File.WriteAllText(path, Log.ToString(), new UTF8Encoding(false));

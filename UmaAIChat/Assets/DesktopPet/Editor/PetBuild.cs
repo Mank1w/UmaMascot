@@ -9,7 +9,7 @@ namespace DesktopPet.Editor
 {
     /// <summary>
     /// Win64 一键构建。命令行调用：
-    /// Unity.exe -quit -batchmode -projectPath "D:\UmaAIChat\UmaAIChat"
+    /// Unity.exe -quit -batchmode -projectPath "<Unity 项目目录>"
     ///          -executeMethod DesktopPet.Editor.PetBuild.BuildWin64 -logFile <path>
     /// </summary>
     public static class PetBuild

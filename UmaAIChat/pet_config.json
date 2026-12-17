@@ -153,9 +153,9 @@
     ],
     "PerceptionEnabled": false,
     "AutoStartEnabled": false,
-    "ServerExecutable": "E:/Software/Anaconda3/envs/backend/python.exe",
-    "ServerArgs": "D:/UmaAIChat/UmaAIChatServerPy/server/main.py --config D:/UmaAIChat/UmaAIChatServerPy/server.toml",
-    "ServerWorkDir": "D:/UmaAIChat/UmaAIChatServerPy",
+    "ServerExecutable": "",
+    "ServerArgs": "server/main.py --config server.toml",
+    "ServerWorkDir": "../UmaAIChatServerPy",
     "ProactiveLines": [
         "今天也一起加油吧！",
         "训练辛苦了，要不要休息一下？",

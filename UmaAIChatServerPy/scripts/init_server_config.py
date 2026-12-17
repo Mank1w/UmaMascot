@@ -28,11 +28,12 @@ def read_key(path: Path) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--key-file", default=r"D:\UmaAIChat\效果演示\api_key.md")
+    parser.add_argument("--key-file", default="",
+                        help="本机密钥文件路径；不入库，留空则 api_key 为空")
     parser.add_argument("--target", default=str(ROOT / "server.toml"))
     parser.add_argument("--root", default=str(ROOT))
     args = parser.parse_args()
-    key = read_key(Path(args.key_file))
+    key = read_key(Path(args.key_file)) if args.key_file else ""
     target = generate_from_template(Path(args.root), Path(args.target), key)
     print(f"[init] config={target} api_key={'loaded' if key else 'empty'}")
 
