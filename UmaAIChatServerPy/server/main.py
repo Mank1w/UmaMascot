@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -32,6 +33,9 @@ def main() -> None:
     args = parser.parse_args()
 
     store = ConfigStore(Path(args.config))
+    # 桌宠本地开关关闭时，在启动采集线程之前消除旧配置的开启状态。
+    if os.environ.get("UMA_PET_DISABLE_PERCEPTION") == "1" and store.perception().get("enabled"):
+        store.update_perception({"enabled": False})
     catalog = PerformanceCatalog(store)
     library = PersonaLibrary()
     prompts = PromptBuilder(store, catalog, library)

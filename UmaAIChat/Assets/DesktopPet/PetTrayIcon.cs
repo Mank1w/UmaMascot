@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
-using UnityEngine;
 
 namespace DesktopPet
 {
@@ -17,7 +16,7 @@ namespace DesktopPet
     /// <summary>
     /// Windows 系统托盘图标。独立后台线程创建一个不显示的顶层窗口并跑消息循环，
     /// 通过 Shell_NotifyIconW 挂托盘图标；不修改 Unity 主窗口过程、不依赖 UWP API。
-    /// 图标优先用随包的虹之蹄铁（32×32 BGRA → HICON），失败回退 exe 内嵌图标。
+    /// 与任务栏共用当前 exe 的应用图标，由 Windows 按系统小图标尺寸提取。
     /// 托盘事件只写入加锁队列，Unity API 全部留在主线程执行。
     /// </summary>
     internal static class PetTrayIcon
@@ -37,7 +36,6 @@ namespace DesktopPet
         private const int NifIcon = 0x0002;
         private const int NifTip = 0x0004;
         private const int IconId = 1;
-        private const int TrayIconSize = 32;
 
         private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
@@ -98,32 +96,6 @@ namespace DesktopPet
             public int y;
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ICONINFO
-        {
-            public int fIcon;
-            public int xHotspot;
-            public int yHotspot;
-            public IntPtr hbmMask;
-            public IntPtr hbmColor;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct BITMAPINFOHEADER
-        {
-            public int biSize;
-            public int biWidth;
-            public int biHeight;
-            public short biPlanes;
-            public short biBitCount;
-            public int biCompression;
-            public int biSizeImage;
-            public int biXPelsPerMeter;
-            public int biYPelsPerMeter;
-            public int biClrUsed;
-            public int biClrImportant;
-        }
-
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern ushort RegisterClassEx(ref WNDCLASSEX wc);
 
@@ -165,32 +137,14 @@ namespace DesktopPet
         private static extern bool Shell_NotifyIcon(int message, ref NOTIFYICONDATA data);
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr ExtractIcon(IntPtr instance, string exeFile, int iconIndex);
+        private static extern uint ExtractIconEx(string exeFile, int iconIndex,
+            IntPtr largeIcons, out IntPtr smallIcon, uint count);
 
         [DllImport("user32.dll")]
         private static extern IntPtr LoadIcon(IntPtr instance, IntPtr iconName);
 
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr CreateIconIndirect(ref ICONINFO iconInfo);
-
-        [DllImport("gdi32.dll")]
-        private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER info,
-            uint usage, out IntPtr bits, IntPtr section, uint offset);
-
-        [DllImport("gdi32.dll")]
-        private static extern IntPtr CreateBitmap(int width, int height, int planes, int bitsPerPixel, byte[] bits);
-
-        [DllImport("gdi32.dll")]
-        private static extern bool DeleteObject(IntPtr obj);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetDC(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
 
         [DllImport("user32.dll")]
         private static extern bool GetCursorPos(out POINT pt);
@@ -211,11 +165,10 @@ namespace DesktopPet
         private static bool _iconAdded;
         private static uint _taskbarCreated;
         private static string _tooltip = "赛马娘桌宠";
-        private static byte[] _iconPixels;         // 32×32 BGRA，自下而上
         private static volatile bool _shuttingDown;
 
-        /// <summary>主线程调用；Texture2D 像素读取必须在主线程完成。</summary>
-        public static bool Init(string tooltip, Texture2D icon)
+        /// <summary>主线程调用，先取得 Unity 主窗口作为托盘窗口的 owner。</summary>
+        public static bool Init(string tooltip)
         {
 #if !UNITY_EDITOR
             if (_thread != null && _thread.IsAlive) return true;
@@ -224,7 +177,6 @@ namespace DesktopPet
             _ownerWnd = PetWindowStyle.MainWindow;
             if (_ownerWnd == IntPtr.Zero)
                 PetLog.Write("Tray: owner window not resolved yet");
-            PrepareIcon(icon);
             _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
             try
             {
@@ -232,8 +184,7 @@ namespace DesktopPet
                 _thread.IsBackground = true;
                 _thread.Name = "DesktopPetTray";
                 _thread.Start();
-                PetLog.Write("Tray: thread started, icon=" +
-                             (_iconPixels != null ? "horseshoe" : "fallback"));
+                PetLog.Write("Tray: thread started");
                 return true;
             }
             catch (Exception e)
@@ -289,53 +240,6 @@ namespace DesktopPet
             }
         }
 
-        /// <summary>把任意尺寸的 RGBA32 贴图盒式缩到 32×32，转成 DIB 用的 BGRA。</summary>
-        private static void PrepareIcon(Texture2D tex)
-        {
-            _iconPixels = null;
-            if (tex == null) return;
-            try
-            {
-                int w = tex.width;
-                int h = tex.height;
-                var src = tex.GetPixels32();
-                if (w <= 0 || h <= 0 || src == null || src.Length < w * h) return;
-                var dst = new byte[TrayIconSize * TrayIconSize * 4];
-                for (int y = 0; y < TrayIconSize; y++)
-                {
-                    int y0 = y * h / TrayIconSize;
-                    int y1 = Math.Max(y0 + 1, (y + 1) * h / TrayIconSize);
-                    for (int x = 0; x < TrayIconSize; x++)
-                    {
-                        int x0 = x * w / TrayIconSize;
-                        int x1 = Math.Max(x0 + 1, (x + 1) * w / TrayIconSize);
-                        long r = 0, g = 0, b = 0, a = 0, n = 0;
-                        for (int sy = y0; sy < y1 && sy < h; sy++)
-                        {
-                            for (int sx = x0; sx < x1 && sx < w; sx++)
-                            {
-                                var c = src[sy * w + sx];
-                                r += c.r; g += c.g; b += c.b; a += c.a;
-                                n++;
-                            }
-                        }
-                        if (n == 0) continue;
-                        int i = (y * TrayIconSize + x) * 4;
-                        dst[i] = (byte)(b / n);
-                        dst[i + 1] = (byte)(g / n);
-                        dst[i + 2] = (byte)(r / n);
-                        dst[i + 3] = (byte)(a / n);
-                    }
-                }
-                _iconPixels = dst;
-            }
-            catch (Exception e)
-            {
-                PetLog.Write("Tray: icon pixels failed " + e.Message);
-                _iconPixels = null;
-            }
-        }
-
         private static void ThreadMain()
         {
             try
@@ -364,7 +268,7 @@ namespace DesktopPet
                     PetLog.Write("Tray: CreateWindowEx rc=" + Marshal.GetLastWin32Error());
                     return;
                 }
-                _hIcon = CreateHIcon();
+                _hIcon = ExtractAppIcon();
                 AddIcon();
                 PetLog.Write("Tray: window created, owner=" + _ownerWnd);
 
@@ -382,6 +286,7 @@ namespace DesktopPet
             finally
             {
                 RemoveIcon();
+                if (_hIcon != IntPtr.Zero) { DestroyIcon(_hIcon); _hIcon = IntPtr.Zero; }
                 if (_hWnd != IntPtr.Zero) { DestroyWindow(_hWnd); _hWnd = IntPtr.Zero; }
                 PetLog.Write("Tray: thread stopped");
             }
@@ -444,7 +349,8 @@ namespace DesktopPet
                 uID = IconId,
                 uFlags = NifMessage | NifIcon | NifTip,
                 uCallbackMessage = (int)WmAppTray,
-                hIcon = _hIcon,
+                // LoadIcon 返回系统共享句柄，不能交给 DestroyIcon。
+                hIcon = _hIcon != IntPtr.Zero ? _hIcon : LoadIcon(IntPtr.Zero, new IntPtr(32512)),
                 szTip = _tooltip
             };
             if (!Shell_NotifyIcon(NimAdd, ref data))
@@ -468,57 +374,22 @@ namespace DesktopPet
             };
             Shell_NotifyIcon(NimDelete, ref data);
             _iconAdded = false;
-            if (_hIcon != IntPtr.Zero) { DestroyIcon(_hIcon); _hIcon = IntPtr.Zero; }
         }
 
-        /// <summary>优先用蹄铁贴图的 32bpp 带 alpha 图标，失败回退 exe 图标 / 系统默认图标。</summary>
-        private static IntPtr CreateHIcon()
+        private static IntPtr ExtractAppIcon()
         {
-            if (_iconPixels != null)
-            {
-                IntPtr hdc = GetDC(IntPtr.Zero);
-                var bi = new BITMAPINFOHEADER
-                {
-                    biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)),
-                    biWidth = TrayIconSize,
-                    biHeight = TrayIconSize,   // 正数 = 自下而上，与 GetPixels32 顺序一致
-                    biPlanes = 1,
-                    biBitCount = 32,
-                    biCompression = 0
-                };
-                IntPtr bits;
-                IntPtr color = CreateDIBSection(hdc, ref bi, 0, out bits, IntPtr.Zero, 0);
-                if (color != IntPtr.Zero && bits != IntPtr.Zero)
-                    Marshal.Copy(_iconPixels, 0, bits, _iconPixels.Length);
-                // 32bpp 图标的 AND 掩码必须全 0（=直接取色彩位图的 alpha），
-                // CreateBitmap 传 NULL 时位图内容未定义，所以显式给一行 4 字节对齐的全 0 位。
-                var maskBits = new byte[((TrayIconSize + 31) / 32) * 4 * TrayIconSize];
-                IntPtr mask = CreateBitmap(TrayIconSize, TrayIconSize, 1, 1, maskBits);
-                var info = new ICONINFO
-                {
-                    fIcon = 1,
-                    hbmMask = mask,
-                    hbmColor = color
-                };
-                IntPtr icon = color != IntPtr.Zero ? CreateIconIndirect(ref info) : IntPtr.Zero;
-                // 成功时两张位图归 HICON 所有；失败才自行释放。
-                if (icon == IntPtr.Zero)
-                {
-                    if (color != IntPtr.Zero) DeleteObject(color);
-                    if (mask != IntPtr.Zero) DeleteObject(mask);
-                }
-                ReleaseDC(IntPtr.Zero, hdc);
-                if (icon != IntPtr.Zero) return icon;
-                PetLog.Write("Tray: horseshoe icon failed, use exe icon");
-            }
             try
             {
-                string exe = Process.GetCurrentProcess().MainModule.FileName;
-                IntPtr h = ExtractIcon(GetModuleHandle(null), exe, 0);
-                if (h != IntPtr.Zero && h != new IntPtr(1) && h != new IntPtr(-1)) return h;
+                using (var process = Process.GetCurrentProcess())
+                {
+                    if (ExtractIconEx(process.MainModule.FileName, 0, IntPtr.Zero, out var icon, 1) == 1
+                        && icon != IntPtr.Zero)
+                        return icon;
+                }
             }
-            catch (Exception) { }
-            return LoadIcon(IntPtr.Zero, new IntPtr(32512)); // IDI_APPLICATION
+            catch (Exception e) { PetLog.Write("Tray: extract exe icon failed " + e.Message); }
+            PetLog.Write("Tray: using system fallback icon");
+            return IntPtr.Zero;
         }
     }
 }

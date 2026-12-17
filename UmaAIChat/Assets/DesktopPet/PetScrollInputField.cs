@@ -29,6 +29,9 @@ namespace DesktopPet
         /// </summary>
         public void RefreshLabel()
         {
+            // 粘贴时原视口可能只显示末尾几行。全文测高后还原起点，滚动由外部视口负责。
+            m_DrawStart = 0;
+            m_DrawEnd = text.Length;
             UpdateLabel();
         }
 

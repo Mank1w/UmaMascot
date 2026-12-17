@@ -32,8 +32,8 @@ class PromptBuilder:
         return self.library.default_text(chara_name)
 
     def persona_text(self, chara_name: str = "") -> str:
-        custom = self.store.persona().get("text", "")
-        return custom.strip() if custom.strip() else self.default_text(chara_name)
+        custom = self.library.character_text(self.store.persona().get("text", ""))
+        return custom or self.default_text(chara_name)
 
     def settings(self, chara_name: str = "") -> dict[str, str]:
         p = self.store.persona()
@@ -79,7 +79,10 @@ class PromptBuilder:
         digest / memories 是已渲染好的整段字符串（§6.3），由调用方用同一份快照生成，
         便于在估算与发送之间复用，不重新读取动作表或人设。空段连同标题一起省略。
         """
-        parts = [self._body(chara_name), self._identity(chara_name), self._format()]
+        s = self.settings(chara_name)
+        common = self.library.common_text(s["name"], s["display_title"])
+        parts = ([common] if common else [])
+        parts += [self._body(chara_name), self._identity(chara_name), self._format()]
         if digest:
             parts.append(digest)
         if memories:

@@ -35,7 +35,8 @@ memory = ""
 # 动作与表情：selected 为设置页展示项（空 = 内置 24 项），disabled 为关闭项 id；
 # 每类最多启用 12 项；emotion_fallback 开启后标记缺失时才额外调用情绪客户端
 [performance]
-selected = []
+# 不写 selected = 使用服务端默认目录（12 动作 + 12 表情）；
+# 设置页增删后由服务端写入，显式写 [] 表示已全部移除。
 disabled = []
 emotion_fallback = false
 

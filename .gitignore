@@ -11,6 +11,7 @@
 /backup/
 /.vs/
 /.idea/
+/searched-images/
 Thumbs.db
 .DS_Store
 
@@ -29,6 +30,7 @@ Thumbs.db
 /UmaAIChat/*.log
 /UmaAIChat/Ignore/
 /UmaAIChat/Screenshots/
+/UmaAIChat/UmaViewer_docs/
 
 # Python 服务端打包产物、大体积依赖与真实凭据
 /UmaAIChatServerPy/.idea/

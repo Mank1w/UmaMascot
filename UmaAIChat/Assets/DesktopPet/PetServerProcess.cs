@@ -99,6 +99,7 @@ namespace DesktopPet
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                if (!cfg.PerceptionEnabled) psi.EnvironmentVariables["UMA_PET_DISABLE_PERCEPTION"] = "1";
                 _process = Process.Start(psi);
                 PetLog.Write("Server: launched " + exe + " " + args);
                 return true;

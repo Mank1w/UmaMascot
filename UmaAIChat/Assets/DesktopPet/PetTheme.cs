@@ -200,6 +200,15 @@ namespace DesktopPet
             return t;
         }
 
+        /// <summary>仅限尺寸固定的标题、按钮和提示。正文按实际字高排版，输入框由 InputField 管理。</summary>
+        public static void FitLabel(Text label, int minimum = 12)
+        {
+            label.verticalOverflow = VerticalWrapMode.Truncate;
+            label.resizeTextMinSize = Mathf.Min(minimum, label.fontSize);
+            label.resizeTextMaxSize = label.fontSize;
+            label.resizeTextForBestFit = true;
+        }
+
         public static Button Button(Transform parent, string name, string text, Color bg, Color fg,
             int fontSize, Action onClick)
         {
@@ -217,7 +226,8 @@ namespace DesktopPet
             btn.colors = cb;
 
             var label = Label(img.transform, "Label", text, fontSize, fg, TextAnchor.MiddleCenter);
-            Stretch(label.rectTransform, Vector2.zero, Vector2.one, new Vector2(10, 4), new Vector2(-10, -4));
+            Stretch(label.rectTransform, Vector2.zero, Vector2.one, new Vector2(8, 3), new Vector2(-8, -3));
+            FitLabel(label);
             if (onClick != null) btn.onClick.AddListener(() => onClick());
             return btn;
         }
@@ -230,10 +240,12 @@ namespace DesktopPet
 
             var text = Label(img.transform, "Text", string.Empty, fontSize, TextMain);
             Stretch(text.rectTransform, Vector2.zero, Vector2.one, new Vector2(14, 6), new Vector2(-14, -6));
-            text.supportRichText = false;
+            text.horizontalOverflow = HorizontalWrapMode.Overflow;
+            img.gameObject.AddComponent<RectMask2D>();
 
             var hint = Label(img.transform, "Placeholder", placeholder, fontSize, TextHint);
             Stretch(hint.rectTransform, Vector2.zero, Vector2.one, new Vector2(14, 6), new Vector2(-14, -6));
+            FitLabel(hint);
 
             field.textComponent = text;
             field.placeholder = hint;

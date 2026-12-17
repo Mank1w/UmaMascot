@@ -200,3 +200,106 @@ GUI 实机待确认：输入框内部滚轮/拖动与边界转发手感、窗口
 用户报告：窗口模式（1280×800）正常，全屏（2560×1600）输入框下方出现大量空白。根因：`PetTextScrollArea.Measure` 调 `TextGenerator.GetPreferredHeight` 后未除以 `pixelsPerUnit`——TextGenerator 输出处于「缩放后」的生成器空间（与 `Text.OnPopulateMesh` 顶点一致），官方 `Text.preferredHeight` 的实现即 `GetPreferredHeight(...) / pixelsPerUnit`；动态字体下 `Text.pixelsPerUnit == canvas.scaleFactor`（`Text.cs` L553-555），而全屏时 `ApplyScale` 令 scaleFactor=2，测高恰好翻倍。窗口模式 scaleFactor=1，除不除都一样，故探针与实机此前均未暴露。修复：`Measure` 与 `RevealCaret` 的 `GetPreferredHeight` / `gen.lines[].topY / height` 统一除以 `label.pixelsPerUnit`，缓存键同步加入 ppu。
 
 验证：探针新增「全屏缩放」阶段（canvas 切 Overlay、scaleFactor=2）——旧算法测高 3320 ≈ 真实高度 1632 的 2 倍（空白实证来源）；修复后全屏 content 1672 vs 窗口 1632（40 行 × 每行 1px 动态字体度量舍入，容差内），滚动条与标签全文正常，窗口模式 11 项检查无回归。日志 `verification\persona_scroll_scale_green.log`、构建 `verification\persona_scroll_scale_build.log`（0 error CS，Win64 Success，dll 更新 18:58）。仍需 GUI 实机确认全屏下输入框高度贴合文本。
+
+## 9. 2026-12-15 三种窗口形态的 UI 回归
+
+### 9.1 聊天文字与缩放
+
+旧实现按 `CanvasScaler.scaleFactor` 标记已排版的记录，动态字体实际取值来自 `Canvas.scaleFactor`。两者相差一帧时，旧字号测出的尺寸被当成新布局缓存。另一个问题是按最大宽度测高后又收窄了短气泡。在 `verification/ui_layout_repro.log` 中，模拟旧比例 0.984375 切到 2 后，「你的室友是谁」内宽只有 115.81，标签高 27.43，实际需要 58。末行分别为「谁」和「！」。主动发言气泡当时未启用。
+
+现在查看器按宽、高相对 1280×800 的较小比例缩放，桌宠与托盘小窗口维持原生像素。切换时立即同步 Canvas，历史布局缓存按实际比例和视口尺寸失效。先定气泡宽度，留一个物理像素余量，再按最终内宽测高。隐藏期间收到的回复先保存，面板重开时统一重排并恢复滚动锚点。关闭设置、模型、资源库或记忆子页后才重新显示聊天，避免底层内容透出和输入抢焦点。
+
+### 9.2 控件边界
+
+- 人设与记忆共用多行输入组件。记忆编辑区高 140，支持滚轮、拖动、滚动条、粘贴及光标跟随。按 Unicode 码点显示字数，超过 160 会提示并保留草稿，服务端存储规则不变。列表正文与来源信息分别测高。服务端不可用时显示重试提示。
+- 仅给固定尺寸的标题和按钮启用字号适配。设置页长状态、黑名单项与动作说明按内容测高。服装栏根据聊天区右侧剩余宽度排布，窄按钮为长名称预留三行。资源库和设置页忽略过期的读取回调。
+- 主动发言在返回时重新检查当前模式和覆盖层状态，超长内容按可见字符分页。右键在查看器客户区不再打开桌宠菜单。桌宠和托盘右键入口保留，托盘临时窗口只显示菜单。
+
+### 9.3 贴边展开
+
+`PetWindowStyle.WorkArea` 根据角色中心取得显示器工作区并转换到主屏左下原点。原逻辑把角色背后的透明留白也计入选边条件，贴边时两个方向都可能失败，进而强行平移整个窗口。`PetOverlayLayout.Calculate` 按左右净空间选边，两边都能放下时尊重 `PetExpandedSide`。先限制面板坐标，再用角色区和面板的并集分配窗口与留白。拖动展开窗口后按实际角色中心反算折叠位置并重新选边。
+
+这次更新取代桌宠实现说明 §23.4 中「角色垂直居中、相机 z 随高度缩放」的假设。扩窗时相机高度、距离和角色位置都保持不变，使用偏轴投影将原来的取景映射到窗口内的角色区域。收起、切换模式时调用 `ResetProjectionMatrix`。保留原来的 DWM 过渡遮罩。
+
+### 9.4 回归方法
+
+在 Unity 批处理命令中指定 `-executeMethod DesktopPet.Editor.PetUiLayoutProbe.RunRegression`。检查 `LAYOUT_PROBE_OK`、`HISTORY_PROBE_OK` 和 `[ScrollProbe] RESULT: PASS` 三个标记。布局探针使用临时历史和人工构造的服务端数据，覆盖 1280×800、2560×1600、1920×1080、3440×1440、1366×768、1024×768，遍历 145 位角色和七条资源组成的完整列表页。边缘测试共 216 组，含四种工作区、九个锚点、三种覆盖层和两种方向偏好，每组还校验三个不同深度的投影点。
+
+### 9.5 验证记录
+
+2026-12-15 的回归结果见 `verification/ui_layout_final.log`，以上三项均通过。Win64 离线副本实测窗口与全屏查看器右键无菜单，原句末尾的「！」和「谁」均处于气泡内。粘贴 161 字记忆草稿可滚到首尾，显示红色超限计数。未提交草稿，也未连接模型服务。
+
+从全屏直接退出后，Unity 会在下次启动时沿用全屏状态，曾导致桌宠窗口无法缩回 160×200。启动时现在显式恢复窗口模式，并保留查看器偏好。按 Esc 退出全屏时同时更新按钮和保存值。右上、右下两个位置分别在隔离的 Win64 测试构建中验证了菜单、聊天、主动气泡均向左展开，收起前后角色中心固定在 (2478, 1498) 和 (2478, 102)。日志见 `verification/ui_edge_red.log`、`verification/ui_edge_green.log`。左侧与多显示器场景仅做了布局和投影测试。正式构建不包含自动切换的测试脚本。
+
+## 10. 2026-12-16 消息时间小字与人设输入框去重
+
+### 10.1 时间显示
+
+`PetChatHistory.Entry` 新增 `time`（Unix 秒），追加消息时由 `PetUI.AppendMessage` 取当前时间一起落盘；旧记录缺字段时值为 0，不显示小字，不影响加载。`PetUI.FormatChatTime` 按日期关系输出：今天 `HH:mm`，昨天 / 前天 `昨天 ` / `前天 ` + `HH:mm`，今年其余日期 `MM-dd HH:mm`，往年 `yyyy-MM-dd HH:mm`。LLM 回复的小字为「时间 · 本轮 X」，用户句只有时间；没有时间的旧记录整行隐藏。行高只在首次出现小字时增加 20px，token 回填不重复占行。`LateUpdate` 比较日期，跨午夜重绑可见行刷新「昨天 / 今天」。
+
+三种形态共用 `RowView` 虚拟行，12px 小字挂在气泡下方，随 CanvasScaler 等比缩放：桌宠（scale=1，620×560 覆盖层）、窗口（1280×800，scale=1）、全屏（按宽高较小比例放大）不需要各自排版。`Tokens` 控件名保留不变，只是文本改为时间 + token 的组合。
+
+### 10.2 人设输入框去重
+
+`scripts/build_persona_library.py` 不再把 `template.md` 拼进每条 `text`，145 条默认正文只保留官方设定译文（特别周另附例句），`default.md` 同步重建。`server/persona_library.py` 新增 `common_text()`：从 `template.md` 去掉 `{profile}` 段、替换 `{name}` / `{user_title}`，只由 `PromptBuilder.system_prompt()` 注入；`/v1/config/persona` 的 `default_text` 仍返回角色特有正文，所以设置页人设输入框不再每段重复通用规则。实际发给模型的 system prompt 含通用段 + 角色正文 + 当前设定 + 回复格式，行为未降级。
+
+### 10.3 验证
+
+`PetChatTimeProbe.Run` 单测五种日期关系与旧记录；`PetHistoryProbe.Run` 检查 200 条混合时间的落盘 / 回放、小字文案与滚动锚点。服务端 35 项测试全绿，`common_text()` 与 `default_text()` 的包含关系已单独核对。
+
+### 10.4 发布版与旧人设兼容验证
+
+2026-12-16 重新打包 Win64 随附服务端，保留现有 server.toml。使用隔离配置启动发布版，确认人设接口默认正文与新版 default.md 一致。读取、保存和生成提示词时，character_text 仅拆分与旧版模板完整匹配的公共段，保留修改过的角色正文及追加例句。通用段使用设置中的有效名字和称呼。服务端 37 项测试通过，覆盖 145 位角色。
+
+Unity 批处理 RunRegression 通过，见 verification/chat_meta_verify.log。桌宠聊天面板、1280×800 窗口及多种全屏尺寸均检查时间标签可见性、12px 字号、文本尺寸和行边界。回放 203 条记录通过。未做桌面实机目视验收。
+
+## 11. 2026-12-17 默认动作表情换版与默认项可删除
+
+### 11.1 口径
+
+旧版 `server/catalog.py` 的 `ENTRIES` 是 2026-12-05 按通用语义挑的 12 动作 + 12 表情，其中部分动作不是特别周会做出来的。以用户当前 `server.toml [performance]` 的 `selected` 减去 `disabled` 得到的 24 项启用集合为准（截图模糊，配置与日志更准确），把这 24 项升为新的默认目录，**id 保持不变**，因此旧配置无需人工改写即可平滑迁移。
+
+| 类别 | 新默认 12 项 |
+| --- | --- |
+| 动作 | `act_think` 思考、`act_idea` 灵光一闪、`act_surprise` 吃了一惊，`lib_act_hello05` 打招呼 05、`lib_act_clap01` 鼓掌 01、`lib_act_happy04` 开心 04、`lib_act_laugh10` 大笑 10、`lib_act_byebye06` 告别 06、`lib_act_bow16` 鞠躬 16、`lib_act_good02` 肯定 02、`lib_act_gatts06` 干劲 06、`lib_act_dance02` 跳舞 02 |
+| 表情 | `face_smile` 微笑、`face_laugh` 开朗大笑、`face_angry` 生气、`face_sad` 难过、`face_troubled` 困扰、`face_surprised` 惊讶、`face_wry` 苦笑、`face_serious` 认真、`face_sleepy` 困倦、`face_flustered` 慌张，`lib_face_Base` 基础 · Base、`lib_face_KusyoAL` KusyoAL · KusyoAL |
+
+9 个资源库动作都带 `mini_asset`（Q 版可用），normal / mini 资源键从 `performance_library.json` 逐项复制，`__init__` 改为「默认目录覆盖同 id 资源库条目」，让 `ENTRIES` 成为唯一权威。`DEFAULT_SELECTED` 随之自动变成这 24 项。
+
+### 11.2 默认项可以删除，也可以找回
+
+- `catalog.remove()` 去掉「默认项不可移除」拦截；`PetUI.BuildPerformanceRows()` 去掉 `if (captured.custom)`，设置页每一行都显示 `×`；`RemoveFromSettings` 失败时回显服务端 `reason`。
+- 删掉后能在资源库面板找回：`library_page()` 把「在 `BY_ID` 中但已不在 `selected`」的默认项作为 `family="默认"` 的候选并入池，`add()` 同时接受资源库 id 与 `BY_ID` 的 id。加回沿用既有规则（默认关闭，可再开启），每类 12 项上限不变。
+- 删除全部后不能复活默认项：`config.DEFAULTS` 与 `server.toml.example` 不再写 `selected`，`server.toml`（源码目录与发布目录）也清掉旧 `selected` / `disabled`。`catalog.selected()` 改为「键缺失 → `DEFAULT_SELECTED`；显式 `[]` → 空」，由设置页首次增删时才写入该键。
+- 旧配置迁移：`selected()` 会过滤掉已不在目录中的废弃 id，旧 `disabled` 中的废弃 id 也不再命中任何项；对本次用户配置，迁移结果恰好就是新默认 24 项且全部启用，界面无跳变。
+
+### 11.3 验证与发布
+
+`backend` 环境脚本验证 5 项：全新配置为 24 项 / 12+12 全启用且动作都有 Q 版资源；旧 `selected`+`disabled` 迁移后集合不变；默认项删除 → 资源库可见 → 加回（默认关闭）→ 开启回到 12；全部删除后重建 `ConfigStore` 仍为空；额外添加项开启时被 12 项上限拒绝。
+
+服务端代码在 PyInstaller 的 PYZ 内，客户端 `PetUI.cs` 在 `Assembly-CSharp.dll` 内，两者都必须重新构建才生效：`scripts/build_server.py` 与 `DesktopPet.Editor.PetBuild.BuildWin64`，日志见 `verification/perf_default_server_build.log`、`verification/perf_default_unity_build.log`。发布目录的 `server.toml` 已保留用户密钥，仅清理 `[performance]` 旧列表。
+
+两项构建均成功（`[DesktopPet] 构建完成`、0 个 `error CS`，`server.exe` 与 `Assembly-CSharp.dll` 时间戳已更新）。另用隔离配置在 32680 端口启动新 `server.exe` 做端到端复核：`GET /v1/config/actions` 返回 24 项 / 12+12 全启用；`POST remove act_think` → 23 项；资源库检索「思考」可见已删除默认项；`add` 加回（默认关闭）后 `toggle` 开启回到 12/12；最后经 `/v1/shutdown` 正常收尾，未触碰用户实际配置。设置页每行 `×` 的实际目视效果待 GUI 实机确认。
+
+## 12. 2026-12-17 自定义 LLM 固定三套共用与端点/模型下拉
+
+### 12.1 三套共用成为唯一模式
+
+`PetUI.cs` 删除「模式：三套共用 / 分别配置」按钮、`_settingsSeparate` 字段与分别配置分支，`SaveLlm()` 固定提交 `LlmPayload.shared`；`ClientConfig()` 一并移除。设置页在「自定义 LLM」标题下写明「三套客户端始终共用同一份配置；仅支持 OpenAI 兼容端点」。服务端 `POST /v1/config/llm` 也收紧：只把 `shared` 转交 `store.update_llm()`，独立 `chat` / `emotion` / `translate` 字段一律忽略，避免脚本绕过 UI 造成三套配置漂移。`update_llm()` 的独立字段分支保留但不再经 API 暴露。
+
+### 12.2 地址预设与模型下拉
+
+`InputRowWithButton()` 把地址与模型两行输入框缩到 380，右侧留「选择 ▾」「模型 ▾」按钮。下拉是挂在 `_settingsPanel`（而非 `_viewerPanel`）上的独立浮层 `LlmDropdown`：标题、关闭、可过滤搜索框、ScrollRect 列表；`BuildSettingsContent()` 重建前与切离设置页时都先 `CloseLlmDropdown()`，`_llmDropdownSerial` 丢弃在途请求，避免选中已销毁的输入框。
+
+- 地址预设 `LlmEndpointPresets` 共 8 项，均为 OpenAI 兼容协议：DeepSeek `https://api.deepseek.com/v1`、Qwen 阿里云百炼 `https://dashscope.aliyuncs.com/compatible-mode/v1`、ChatGPT / OpenAI `https://api.openai.com/v1`、Moonshot、智谱 GLM、硅基流动、火山方舟、Groq。项格式为「显示名|地址」，选中时只把地址写入输入框，输入框仍可手填自定义兼容端点。
+- 模型下拉打开时按当前地址 / Key / 代理请求 `GET /v1/config/llm/models`，返回列表可输入关键字过滤；因部分端点 `/models` 返回上百项，一次最多渲染 60 行并提示总数。选中项写回 `s_model`，端点不支持或网络失败时给中文 Toast，手填始终可用。
+
+### 12.3 新接口与验证
+
+`server/model_catalog.py` 提供 `resolve_key()`（掩码 `********` 或空值回退已保存的 `chat.api_key`，新填 Key 优先）与 `fetch_models()`（`httpx.Client(base_url=...)` 请求 `/models`，解析 OpenAI 标准 `{"data":[{"id":...}]}`，排序去重；地址、Key、网络、HTTP 状态、非 JSON 结构均返回中文 reason）。路由 `GET /v1/config/llm/models?api_url=&api_key=&proxy=` 返回 `ok / models / count / reason`，不落盘、不缓存。
+
+`backend` 环境验证：本地 stub 端点的 `/v1/models` 正确解析 3 个模型；非法地址 / 空 Key / 连接失败均有中文 reason；掩码回退；`TestClient` 直连路由成功；`POST /v1/config/llm` 同时带 `chat.model=rogue-model` 与 `shared.model` 时三套都取 shared 值。另用真实 Key 实测百炼兼容端点 `/models` 返回 197 个模型，DeepSeek 用错误 Key 如实报 401。构建日志见 `verification/llm_dropdown_{server,unity}_build.log`；两项构建均成功（0 个 `error CS`）。隔离配置在 32680 端口启动新 `server.exe` 复核打包版：`GET /v1/config/llm/models` 返回 197 项且含 `qwen-plus`，空地址给中文错误，`POST /v1/config/llm` 带独立 `chat.model=rogue-model` 时三套都取 `shared.model`，最后 `/v1/shutdown` 正常收尾。下拉浮层的 GUI 实机目视效果待确认。
+
+### 12.4 关于 `效果演示/1.cs` 跳过 Unity 开场动画
+
+该脚本是社区流传的 `SkipUnityLogo` 写法：`[RuntimeInitializeOnLoadMethod(BeforeSplashScreen)]` + `SplashScreen.Stop(StopImmediate)`，`#if !UNITY_EDITOR` 只在构建后生效，`[Preserve]` 防裁剪，WebGL 走 `focusChanged`、其它平台在 `Task.Run` 后台线程调用。Unity 2022.3 官方手册明确：只有 Plus / Pro / Enterprise 可完全关闭启动画面与 Unity 标志，Personal 版不能关闭 Show Splash Screen、不能禁用 Unity 标志、叠加不透明度最低 0.5。因此这不是官方支持的跳过方式，效果依赖版本与许可证，且后台线程调用 Unity API 有竞态/崩溃风险。本项目 `ProjectSettings.asset` 已是 `m_ShowUnitySplashScreen: 0`、`m_SplashScreenLogos: []`，仍出现 Made with Unity 属许可证强制加回。本轮未把该脚本加入 `Assets/`，需要时再单独验证。

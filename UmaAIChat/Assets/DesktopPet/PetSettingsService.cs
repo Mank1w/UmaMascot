@@ -51,6 +51,16 @@ namespace DesktopPet
         public LlmClientConfig translate;
     }
 
+    /// <summary>GET /v1/config/llm/models：当前端点 + Key 支持的 OpenAI 兼容模型。</summary>
+    [Serializable]
+    public class LlmModelsView
+    {
+        public bool ok;
+        public string reason;
+        public string[] models;
+        public int count;
+    }
+
     [Serializable]
     public class PersonaView
     {

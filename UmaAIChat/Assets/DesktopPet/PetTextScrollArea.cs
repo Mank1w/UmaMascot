@@ -28,14 +28,14 @@ namespace DesktopPet
         private ScrollRect _parent;
         private RectTransform _viewRect;
         private float _viewport;
-        private float _barWidth = 14f;
+        private const float BarWidth = 14f;
 
         private TextGenerator _gen;
         private string _measuredText;
         private float _measuredWidth;
-        private float _measuredHeight;
         private float _measuredPpu;
         private bool _revealCaret;
+        private int _lastCaret;
 
         public void Init(RectTransform content, PetScrollInputField field, ScrollRect scroll, Scrollbar bar,
             float viewportHeight, ScrollRect parent)
@@ -71,21 +71,40 @@ namespace DesktopPet
 
             float boxWidth = _viewRect.rect.width;
             string text = _field.text;
+            float ppu = label.pixelsPerUnit;
+            if (boxWidth <= TextPadX * 2f + BarWidth || ppu <= 0f) return;
+            if (_field.isFocused && _lastCaret != _field.selectionFocusPosition) _revealCaret = true;
+            _lastCaret = _field.selectionFocusPosition;
+            // 缓存全部测量的输入条件。滚动条显现时有两种测量宽度，不能让它们每帧互相淘汰。
+            bool reflow = text != _measuredText || boxWidth != _measuredWidth || ppu != _measuredPpu;
+            if (reflow)
+            {
+                _measuredText = text;
+                _measuredWidth = boxWidth;
+                _measuredPpu = ppu;
+                Resize(label, text, boxWidth);
+            }
+            if (_revealCaret)
+            {
+                _revealCaret = false;
+                RevealCaret(label, text);
+            }
+        }
 
+        private void Resize(Text label, string text, float boxWidth)
+        {
             // 先按无滚动条的宽度测全文；溢出才显示滚动条，出现后文本变窄、行数只增不减，
             // 溢出状态不会因此翻转，无需迭代。
             float fullNoBar = Measure(label, text, boxWidth - TextPadX * 2f);
             bool showBar = fullNoBar + TextPadY * 2f > _viewport + 0.5f;
-            float full = showBar ? Measure(label, text, boxWidth - _barWidth - TextPadX * 2f) : fullNoBar;
+            float full = showBar ? Measure(label, text, boxWidth - BarWidth - TextPadX * 2f) : fullNoBar;
             float height = Mathf.Max(_viewport, full + TextPadY * 2f);
-            float width = showBar ? -_barWidth : 0f;
+            float width = showBar ? -BarWidth : 0f;
 
             var size = new Vector2(width, height);
             if (_content.sizeDelta != size)
             {
                 _content.sizeDelta = size;
-                // 内容尺寸变了，让 InputField 按新矩形重切标签，否则标签停留在旧切片。
-                _field.RefreshLabel();
                 // 高度收缩时把越界的滚动位置收回可视范围。
                 float overflow = height - _viewport;
                 if (_content.anchoredPosition.y > overflow)
@@ -95,12 +114,8 @@ namespace DesktopPet
 
             if (_bar != null && _bar.gameObject.activeSelf != showBar)
                 _bar.gameObject.SetActive(showBar);
-
-            if (_revealCaret)
-            {
-                _revealCaret = false;
-                RevealCaret(label, text);
-            }
+            // 切换缩放时即使逻辑高度不变，InputField 也可能仍持有上一帧的切片。
+            _field.RefreshLabel();
         }
 
         /// <summary>
@@ -114,15 +129,8 @@ namespace DesktopPet
             if (string.IsNullOrEmpty(text)) return 0f;
             if (_gen == null) _gen = new TextGenerator();
             float ppu = Mathf.Max(0.0001f, label.pixelsPerUnit);
-            if (text == _measuredText && Mathf.Abs(width - _measuredWidth) < 0.1f
-                && Mathf.Abs(ppu - _measuredPpu) < 0.01f)
-                return _measuredHeight;
             var settings = label.GetGenerationSettings(new Vector2(Mathf.Max(10f, width), 10000f));
-            _measuredHeight = _gen.GetPreferredHeight(text, settings) / ppu;
-            _measuredText = text;
-            _measuredWidth = width;
-            _measuredPpu = ppu;
-            return _measuredHeight;
+            return Mathf.Ceil(_gen.GetPreferredHeight(text, settings) / ppu) + 1f;
         }
 
         /// <summary>把光标所在行滚进可视窗口；仅在聚焦编辑、内容溢出时有意义。</summary>
@@ -130,13 +138,11 @@ namespace DesktopPet
         {
             float overflow = _content.sizeDelta.y - _viewport;
             if (overflow <= 0.5f || string.IsNullOrEmpty(text)) return;
-            int caret = Mathf.Clamp(_field.caretPosition, 0, text.Length);
-            float width = _content.sizeDelta.x < -0.1f
-                ? _viewRect.rect.width - _barWidth - TextPadX * 2f
-                : _viewRect.rect.width - TextPadX * 2f;
+            int caret = Mathf.Clamp(_field.selectionFocusPosition, 0, text.Length);
+            float width = label.rectTransform.rect.width;
             var settings = label.GetGenerationSettings(new Vector2(Mathf.Max(10f, width), 10000f));
             var gen = _gen ?? (_gen = new TextGenerator());
-            gen.Populate(text, settings);
+            if (!gen.Populate(text, settings) || gen.lineCount == 0) return;
             // lines[].topY / height 同为生成器空间值，除回本地单位（见 Measure 注释）。
             float ppu = Mathf.Max(0.0001f, label.pixelsPerUnit);
 
@@ -147,7 +153,8 @@ namespace DesktopPet
                 if (i + 1 >= gen.lineCount) break;
                 if (caret < gen.lines[i + 1].startCharIdx) break;
             }
-            float caretY = TextPadY + gen.lines[line].topY / ppu;
+            // topY 是相对 pivot、向上为正的坐标。使用与首行的差值，不受测量矩形高度影响。
+            float caretY = TextPadY + (gen.lines[0].topY - gen.lines[line].topY) / ppu;
             float lineH = Mathf.Max(12f, gen.lines[line].height / ppu);
 
             float s = _content.anchoredPosition.y;

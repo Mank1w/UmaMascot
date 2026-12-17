@@ -13,6 +13,7 @@ from .catalog import MAX_PER_KIND, PerformanceCatalog
 from .config import ConfigStore
 from .llm import LLMManager, Task
 from .memory import MemoryService
+from .model_catalog import fetch_models, resolve_key
 from .prompt import PromptBuilder
 from .perception.trigger import PendingProactive, PerceptionLoop
 from .tts import TTSManager
@@ -140,18 +141,20 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
     @app.get("/v1/proactive/pull")
     def proactive_pull():
         item = pending.pull()
+        if not store.perception().get("enabled"):
+            return JSONResponse({})
         return JSONResponse(item or {})
 
     @app.post("/v1/perception")
     def perception_update(payload: dict[str, Any] = Body(default_factory=dict)):
         applied = store.update_perception(payload)
-        loop.notify()
         if mem is not None and applied:
             # 黑名单变化或关闭感知：增加 revision，丢弃待提取样本与待播报。
             mem.invalidate(reason="perception")
-            if "blacklist" in applied or ("enabled" in applied and not applied["enabled"]):
-                loop.reset_stability()
-                pending.clear()
+        if "blacklist" in applied or applied.get("enabled") is False:
+            loop.reset_stability()
+            pending.clear()
+        loop.notify()
         return {"ok": True, "applied": applied, "status": loop.status()}
 
     @app.get("/v1/perception/status")
@@ -164,7 +167,9 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
 
     @app.post("/v1/config/llm")
     def config_llm(payload: dict[str, Any] = Body(default_factory=dict)):
-        changes = store.update_llm(payload)
+        # 三套客户端永远共用一份配置：只接受 shared，独立字段一律忽略。
+        shared = payload.get("shared")
+        changes = store.update_llm({"shared": shared} if isinstance(shared, dict) else {})
         llm.rebuild_clients(changes)
         if mem is not None:
             mem.invalidate(reason="llm_config")
@@ -172,6 +177,14 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
                                             for f, v in fields.items()}
                                         for k, fields in changes.items()},
                 "config": store.public_config()}
+
+    @app.get("/v1/config/llm/models")
+    def llm_models(api_url: str = "", api_key: str = "", proxy: str = ""):
+        """设置页「模型 ▾」：按当前地址 + Key 拉取该端点支持的 OpenAI 兼容模型。"""
+        models, error = fetch_models(api_url, resolve_key(api_key, store), proxy)
+        if error:
+            return {"ok": False, "reason": error, "models": [], "count": 0}
+        return {"ok": True, "models": models, "count": len(models), "reason": ""}
 
     @app.post("/v1/config/chara")
     def chara_sync(payload: dict[str, Any] = Body(default_factory=dict)):
@@ -188,7 +201,7 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
         info = prompts.library.info(key)
         # 旧记忆字段在新版恒为空，保留字段仅为兼容旧客户端。
         return {"name": p.get("name", ""), "user_title": p.get("user_title", ""),
-                "text": p.get("text", ""), "memory": "",
+                "text": prompts.library.character_text(p.get("text", "")), "memory": "",
                 "default_text": prompts.default_text(key),
                 "resolved_name": prompts.settings(key).get("name", ""),
                 "chara": info["chara"], "has_default": info["has_default"]}
@@ -200,8 +213,8 @@ def create_app(store: ConfigStore, llm: LLMManager, tts: TTSManager,
             payload = {"name": "", "user_title": "训练员", "text": ""}
         elif isinstance(payload.get("text"), str):
             # 与当前角色默认正文一致时视为「使用默认」，不写入 server.toml。
-            if payload["text"].strip() == prompts.default_text(key).strip():
-                payload = dict(payload, text="")
+            text = prompts.library.character_text(payload["text"])
+            payload = dict(payload, text="" if text == prompts.default_text(key) else text)
         applied = store.update_persona(payload)
         llm.clear_context()
         return {"ok": True, "applied": applied, "persona": persona_get(key)}

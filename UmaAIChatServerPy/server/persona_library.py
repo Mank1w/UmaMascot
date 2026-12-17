@@ -11,6 +11,7 @@ from pathlib import Path
 
 DATA_FILE = Path(__file__).resolve().parent / "data" / "persona_library.json"
 FALLBACK_FILE = Path(__file__).resolve().parent / "persona" / "default.md"
+COMMON_FILE = Path(__file__).resolve().parent / "persona" / "template.md"
 FALLBACK_TEXT = "你是陪伴用户的桌面宠物。"
 
 
@@ -39,6 +40,10 @@ class PersonaLibrary:
             self.fallback = Path(fallback_file).read_text(encoding="utf-8").strip()
         except OSError:
             self.fallback = FALLBACK_TEXT
+        try:
+            self.template = COMMON_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            self.template = ""
 
     @property
     def count(self) -> int:
@@ -50,8 +55,27 @@ class PersonaLibrary:
         return self.entries.get(cn) if cn else None
 
     def default_text(self, name: str = "") -> str:
+        """角色特有正文：设置页人设输入框只展示这一段，不含通用规则。"""
         entry = self.resolve(name)
         return (entry.get("text") or self.fallback).strip() if entry else self.fallback
+
+    def character_text(self, text: str) -> str:
+        """兼容旧版保存的整份模板，仅拆掉完整匹配的公共段，保留追加的例句。"""
+        value = text.strip().replace("\r\n", "\n")
+        prefix, marker, suffix = self.template.partition("{profile}")
+        if marker and prefix and suffix and value.startswith(prefix):
+            profile, found, extra = value[len(prefix):].partition(suffix)
+            if found:
+                return (profile + extra).strip()
+        return value
+
+    def common_text(self, name: str = "", user_title: str = "") -> str:
+        """通用提示词：只进 system prompt，不进人设输入框。性格段由角色正文提供。"""
+        if not self.template:
+            return ""
+        text = re.sub(r"\n*性格：\s*\n*\s*\{profile\}\s*\n*", "\n", self.template)
+        text = text.replace("{name}", name or "").replace("{user_title}", user_title or "")
+        return text.strip()
 
     def info(self, name: str = "") -> dict:
         """供配置端点回显：是否命中、解析到的名字与官方设定摘要。"""

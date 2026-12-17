@@ -96,7 +96,8 @@ namespace DesktopPet
         private PetOverlayKind _overlayKind = PetOverlayKind.None;
         private float _expandedW;
         private float _expandedH;
-        private float _charCenterX;
+        private Vector2 _petCenter;
+        private bool _overlayProjection;
         private Vector2 _collapsedPos;
         private bool _collapsedPosValid;
 
@@ -201,6 +202,7 @@ namespace DesktopPet
                     _cfg.ChatEmotionCsv, () => _cfg.CharacterName)
                 : stub;
             PetServerProcess.Ensure(this, _cfg);
+            _ui.SyncPerception();
             StartCoroutine(SyncCharaRoutine());
 
             SetupWindow();
@@ -282,10 +284,7 @@ namespace DesktopPet
         {
 #if !UNITY_EDITOR
             PetWindowStyle.CacheMainWindow();
-            Texture2D icon = null;
-            try { icon = Resources.Load<Texture2D>("horseshoe_rainbow"); }
-            catch (Exception e) { PetLog.Write("Tray: icon load " + e.Message); }
-            PetTrayIcon.Init("赛马娘桌宠（左键唤出 · 右键菜单）", icon);
+            PetTrayIcon.Init("赛马娘桌宠（左键唤出 · 右键菜单）");
 #endif
         }
 
@@ -507,21 +506,12 @@ namespace DesktopPet
             switch (kind)
             {
                 case PetOverlayKind.Menu:
-                    uiW = _cfg.MenuOverlayWidth; uiH = PetUI.MenuHeight(_cfg); break;
+                    uiW = Mathf.Max(PetUI.MenuWidth, _cfg.MenuOverlayWidth); uiH = PetUI.MenuHeight(_cfg); break;
                 case PetOverlayKind.Bubble:
-                    uiW = _cfg.BubbleOverlayWidth; uiH = _cfg.BubbleOverlayHeight; break;
+                    uiW = Mathf.Max(240, _cfg.BubbleOverlayWidth); uiH = Mathf.Max(150, _cfg.BubbleOverlayHeight); break;
                 default:
-                    uiW = _cfg.ChatOverlayWidth; uiH = _cfg.ChatOverlayHeight; break;
+                    uiW = Mathf.Max(340, _cfg.ChatOverlayWidth); uiH = Mathf.Max(300, _cfg.ChatOverlayHeight); break;
             }
-            uiW = Mathf.Max(120f, uiW);
-            uiH = Mathf.Max(80f, uiH);
-
-            float gap = Mathf.Max(0, _cfg.PetOverlayGap);
-            float mx = Mathf.Max(0, _cfg.PetOverlayMarginX);
-            float my = Mathf.Max(0, _cfg.PetOverlayMarginY);
-            float W1 = W0 + gap + uiW + 2f * mx;
-            float H1 = Mathf.Max(H0, uiH) + 2f * my;
-
             if (!_collapsedPosValid)
             {
                 _collapsedPos = (_uwc != null && _windowApplied)
@@ -530,56 +520,23 @@ namespace DesktopPet
                 _collapsedPosValid = true;
             }
 
-            // 角色中心在扩展窗口内的 x（窗口内坐标，左下原点）。
-            float charRight = mx + W0 * 0.5f;
-            float charLeft = mx + uiW + gap + W0 * 0.5f;
-
-            // 保持角色屏幕位置不变：X1 = X0 + W0/2 - charCenterX
-            float X0 = _collapsedPos.x;
-            float Y0 = _collapsedPos.y;
-            float X1r = X0 + W0 * 0.5f - charRight;
-            float X1l = X0 + W0 * 0.5f - charLeft;
-
-            float screenW = Screen.currentResolution.width;
-            float screenH = Screen.currentResolution.height;
-            const float edge = 8f;
-
-            bool uiRight = UiOnRight;
-            float X1 = uiRight ? X1r : X1l;
-            if (screenW > 0 && (X1 < edge || X1 + W1 > screenW - edge))
-            {
-                float alt = uiRight ? X1l : X1r;
-                if (alt >= edge && alt + W1 <= screenW - edge)
-                {
-                    uiRight = !uiRight;
-                    X1 = alt;
-                }
-                else
-                {
-                    X1 = Mathf.Clamp(X1, edge, Mathf.Max(edge, screenW - W1 - edge));
-                }
-            }
-
-            // Y 方向同理：保持角色垂直位置不变，再做屏幕边界钳制。
-            float Y1 = Y0 + H0 * 0.5f - H1 * 0.5f;
-            if (screenH > 0)
-                Y1 = Mathf.Clamp(Y1, edge, Mathf.Max(edge, screenH - H1 - edge));
-
+            var pet = new Rect(_collapsedPos, new Vector2(W0, H0));
+            var area = PetWindowStyle.WorkArea(pet.center);
+            var layout = PetOverlayLayout.Calculate(pet, area, new Vector2(uiW, uiH), UiOnRight,
+                Mathf.Max(0, _cfg.PetOverlayGap),
+                new Vector2(Mathf.Max(0, _cfg.PetOverlayMarginX), Mathf.Max(0, _cfg.PetOverlayMarginY)),
+                kind == PetOverlayKind.Menu ? PetUI.MenuWidth : 240f);
             _expanded = true;
-            _expandedW = W1;
-            _expandedH = H1;
-            _charCenterX = uiRight ? charRight : charLeft;
+            _expandedW = layout.Window.width;
+            _expandedH = layout.Window.height;
+            _petCenter = layout.PetCenter;
 
             if (_uwc != null && _windowApplied)
-            {
-                SetPetWindowMasked(new Vector2(W1, H1), new Vector2(X1, Y1));
-            }
+                SetPetWindowMasked(layout.Window.size, layout.Window.position);
             ApplyCharacterLayout();
-
-            float uiX = uiRight ? (mx + W0 + gap) : mx;
-            _ui.SetOverlayRect(new Rect(uiX, my, uiW, H1 - 2f * my), uiRight, (int)W1, (int)H1);
-            PetLog.Write("Overlay: " + kind + ", win=" + W1 + "x" + H1 +
-                         ", uiRight=" + uiRight + ", pos=" + new Vector2(X1, Y1));
+            _ui.SetOverlayRect(layout.Panel, layout.OnRight, (int)_expandedW, (int)_expandedH);
+            PetLog.Write("Overlay: " + kind + ", win=" + layout.Window +
+                         ", uiRight=" + layout.OnRight + ", area=" + area);
         }
 
         // ---------------------------------------------------------------- 扩窗过渡（BUG-001 修复）
@@ -746,12 +703,19 @@ namespace DesktopPet
             StartCoroutine(ApplyFullscreen(!_cfg.ViewerFullscreen));
         }
 
-        private IEnumerator ApplyFullscreen(bool fullscreen)
+        private int _fullscreenSerial;
+
+        private IEnumerator ApplyFullscreen(bool fullscreen, bool remember = true)
         {
-            _cfg.ViewerFullscreen = fullscreen;
-            PetConfig.Save(_cfg);
-            _ui.SetFullscreenState(fullscreen);
+            int serial = ++_fullscreenSerial;
+            if (remember)
+            {
+                _cfg.ViewerFullscreen = fullscreen;
+                PetConfig.Save(_cfg);
+                _ui.SetFullscreenState(fullscreen);
+            }
             yield return null;
+            if (serial != _fullscreenSerial) yield break;
 #if !UNITY_EDITOR
             var size = ViewerWindowedSize();
             if (fullscreen)
@@ -764,6 +728,7 @@ namespace DesktopPet
             {
                 Screen.SetResolution((int)size.x, (int)size.y, FullScreenMode.Windowed);
                 for (int i = 0; i < 3; i++) yield return null;
+                if (serial != _fullscreenSerial || _trayMenuActive) yield break;
                 if (_uwc != null && _windowApplied)
                 {
                     if (_mode == PetMode.Pet)
@@ -771,6 +736,11 @@ namespace DesktopPet
                         // SetResolution 会重建窗口，透明与无边框状态必须在重建后重设，
                         // 否则从全屏查看器切回桌宠同样会留下白色窗口底。
                         ApplyWindowForMode(true);
+                        if (_ui.CurrentOverlay != PetOverlayKind.None)
+                        {
+                            ApplyOverlay(_ui.CurrentOverlay);
+                            yield break;
+                        }
                         RestorePetWindowPosition();
                     }
                     else
@@ -791,8 +761,11 @@ namespace DesktopPet
 
         private void ApplyViewerFullscreenAtStart()
         {
-            if (_mode != PetMode.Viewer || !_cfg.ViewerFullscreen) return;
-            StartCoroutine(ApplyFullscreen(true));
+            // 全屏直接退出后 Unity 可能按上次全屏状态启动，UWC 此时无法设置桌宠尺寸和位置。
+            // 按启动目标恢复原生窗口，不覆盖用户下次进入查看器时的偏好。
+            bool fullscreen = _mode == PetMode.Viewer && _cfg.ViewerFullscreen;
+            if (fullscreen || Screen.fullScreen)
+                StartCoroutine(ApplyFullscreen(fullscreen, false));
         }
 
         /// <summary>从查看器切回桌宠时，回到用户原来摆放的位置。</summary>
@@ -826,23 +799,14 @@ namespace DesktopPet
             if (cam == null) return;
 
             bool pet = _mode == PetMode.Pet;
-            float H0 = Mathf.Max(1, _cfg.PetWindowHeight);
-            float ratio = (pet && _expanded) ? Mathf.Max(1f, _expandedH / H0) : 1f;
-
             bool useInteraction = !pet && _interaction != null;
             // 无 Q 版模型的卫星马娘在桌宠窗口里以正常体型显示，改用 normal 取景参数。
             float petY = _petUsesNormalBody ? _cfg.CameraNormalY : _cfg.CameraMiniY;
             float petZ = _petUsesNormalBody ? _cfg.CameraNormalZ : _cfg.CameraMiniZ;
-            // 扩窗时只把相机距离 z 按 ratio 拉远（保持角色像素大小）；
-            // 相机高度 y 绝不能跟着乘 ratio：角色世界高度不变（~petY），相机抬高
-            // 后仍水平朝向，会让角色在窗口内落到中心以下 petY·(ratio−1)·pxPerWorld
-            // 像素（chat 扩窗约 181px），而窗口位置补偿 Y1 = Y0+H0/2−H1/2 假设角色
-            // 位于窗口垂直正中——两者矛盾即 BUG-001 观察到的“角色持续下移”；
-            // 同时从 petY·ratio 的高度水平俯视会产生“低头/前倾”的透视变形
-            // （被误认为动作突变）。y 保持 petY 不变，扩窗前后取景角度完全一致。
+            // 保持折叠时的相机高度和距离，边缘展开由偏轴投影补偿。
             float y = pet ? petY
                           : (useInteraction ? _interaction.CurrentCameraY : _cfg.CameraNormalY);
-            float z = pet ? petZ * ratio
+            float z = pet ? petZ
                           : (useInteraction ? _interaction.CurrentCameraZ : _cfg.CameraNormalZ);
             float x = pet ? 0f : _cfg.ViewerCameraX;
             cam.transform.position = new Vector3(x, y, z);
@@ -858,22 +822,17 @@ namespace DesktopPet
                 cam.backgroundColor = PetTheme.ViewerBackdrop;
             }
 
-            var builder = UmaViewerBuilder.Instance;
-            var container = builder != null ? builder.CurrentUMAContainer : null;
-            if (container == null) return;
-
-            if (!pet || !_expanded)
+            if (pet && _expanded)
             {
-                container.transform.position = Vector3.zero;
-                return;
+                cam.projectionMatrix = PetOverlayLayout.Projection(_cfg.CameraFov, cam.nearClipPlane,
+                    cam.farClipPlane, Mathf.Max(1, _cfg.PetWindowHeight), _petCenter, CurrentSize());
+                _overlayProjection = true;
             }
-
-            float tan = Mathf.Tan(_cfg.CameraFov * 0.5f * Mathf.Deg2Rad);
-            float aspect = _expandedW / Mathf.Max(1f, _expandedH);
-            float halfWorldWidth = z * tan * aspect;
-            float u = _charCenterX / Mathf.Max(1f, _expandedW);
-            float worldX = (0.5f - u) * 2f * halfWorldWidth;
-            container.transform.position = new Vector3(worldX, 0f, 0f);
+            else if (_overlayProjection)
+            {
+                cam.ResetProjectionMatrix();
+                _overlayProjection = false;
+            }
         }
 
         // ---------------------------------------------------------------- 模型加载
@@ -1300,7 +1259,7 @@ namespace DesktopPet
 
             // 菜单窗口：菜单本身 220×MenuHeight 贴窗口顶部，四周留 PetOverlayMargin。
             float menuW = PetUI.MenuWidth;
-            float menuH = PetUI.MenuHeight(_cfg);
+            float menuH = _mode == PetMode.Pet ? PetUI.MenuHeight(_cfg) : PetUI.ViewerMenuHeight;
             float mx = Mathf.Max(0, _cfg.PetOverlayMarginX);
             float my = Mathf.Max(0, _cfg.PetOverlayMarginY);
             float W = menuW + 2f * mx;
@@ -1331,7 +1290,7 @@ namespace DesktopPet
             _ui.SetOverlayRect(new Rect(mx, my, menuW, H - 2f * my), true, (int)W, (int)H);
 
             PetWindowStyle.SetMainWindowVisible(true);
-            _ui.ShowMenu(Vector2.zero, _mode == PetMode.Pet);
+            _ui.ShowMenu(fromTray: true);
             _menuOpenedAt = Time.unscaledTime;
             // SetForegroundWindow 后 Unity 的 isFocused 要过几帧才跟上，短暂屏蔽失焦收起。
             _trayMenuGraceUntil = Time.unscaledTime + 1.2f;
@@ -1420,11 +1379,15 @@ namespace DesktopPet
             yield return new WaitForSeconds(Mathf.Max(0f, _cfg.BubbleDelaySeconds));
             while (_mode == PetMode.Pet)
             {
-                if (!_ui.IsChatOpen && !_ui.IsMenuOpen && !_wanderActive)
+                if (_ui.CanPullProactive && !_ui.IsChatOpen && !_ui.IsMenuOpen && !_wanderActive)
                 {
+                    int revision = _ui.PerceptionRevision;
                     ChatReply reply = null;
                     yield return PullProactive(r => reply = r);
-                    if (reply != null && !string.IsNullOrEmpty(reply.DisplayText))
+                    // 拉取期间可能已打开聊天、菜单或切换形态，显示与动作一起重新判断。
+                    if (reply != null && !string.IsNullOrEmpty(reply.DisplayText) &&
+                        _ui.CanPullProactive && revision == _ui.PerceptionRevision &&
+                        _mode == PetMode.Pet && !_ui.Suspended && !_ui.IsChatOpen && !_ui.IsMenuOpen && !_wanderActive)
                     {
                         float stay = UnityEngine.Random.Range(_cfg.BubbleMinSeconds, _cfg.BubbleMaxSeconds);
                         _ui.ShowBubble(reply.DisplayText, stay);
@@ -1671,14 +1634,14 @@ namespace DesktopPet
                 pos = Vector2.Lerp(start, target, t);
                 if (_cfg.WanderMoveWindow && _uwc != null) _uwc.windowPosition = pos;
                 // 覆盖层扩窗以 _collapsedPos 为基准，走动过程中必须同步更新。
-                _collapsedPos = pos;
+                _collapsedPos = _cfg.WanderMoveWindow ? pos : start;
                 _collapsedPosValid = true;
                 yield return null;
             }
             // 若这一帧已经被覆盖层扩窗接管，就不要再回写位置，否则会把扩窗后的窗口挪回折叠位。
             if (_cfg.WanderMoveWindow && _uwc != null && (_ui == null || !_ui.HasOverlay))
                 _uwc.windowPosition = pos;
-            _collapsedPos = pos;
+            _collapsedPos = _cfg.WanderMoveWindow ? pos : start;
             _collapsedPosValid = true;
             _wanderActive = false;
             SetWanderYaw(false, 0f, null);
@@ -1739,11 +1702,14 @@ namespace DesktopPet
                 _uwc.isTopmost = (_mode == PetMode.Pet) && _cfg.Topmost;
                 _uwc.isTransparent = (_mode == PetMode.Pet);
                 _uwc.windowSize = CurrentSize();
-                if (_cfg.WindowX >= 0 && _cfg.WindowY >= 0)
-                    _uwc.windowPosition = new Vector2(_cfg.WindowX, _cfg.WindowY);
-                _collapsedPos = (_cfg.WindowX >= 0 && _cfg.WindowY >= 0)
-                    ? new Vector2(_cfg.WindowX, _cfg.WindowY)
-                    : _uwc.windowPosition;
+                // 副屏可能位于主屏左侧或下方，负坐标也有效。仅 (-1, -1) 表示尚未保存。
+                bool saved = _cfg.WindowX != -1 || _cfg.WindowY != -1;
+                var anchor = saved ? new Vector2(_cfg.WindowX, _cfg.WindowY) : _uwc.windowPosition;
+                var petSize = new Vector2(_cfg.PetWindowWidth, _cfg.PetWindowHeight);
+                var work = PetWindowStyle.WorkArea(anchor + petSize * 0.5f);
+                _collapsedPos = work.Overlaps(new Rect(anchor, petSize)) ? anchor : work.center - petSize * 0.5f;
+                if (_mode == PetMode.Pet) _uwc.windowPosition = _collapsedPos;
+                else if (!_cfg.ViewerFullscreen) CenterViewerWindow();
                 _collapsedPosValid = true;
                 PetLog.Write("Window: handle ready, size=" + CurrentSize() +
                              ", pos=" + _uwc.windowPosition);
@@ -1782,12 +1748,15 @@ namespace DesktopPet
 
         private void HandleInput()
         {
+            // 原查看器也会处理 Esc，保持按钮、窗口固定尺寸与配置同步。
+            if (_mode == PetMode.Viewer && _cfg.ViewerFullscreen && Input.GetKeyDown(KeyCode.Escape))
+                StartCoroutine(ApplyFullscreen(false));
             var mp = new Vector2(Input.mousePosition.x, Input.mousePosition.y);
             var cur = ScreenCursor();
 
-            if (Input.GetMouseButtonDown(1))
+            if (_mode == PetMode.Pet && !_trayMenuActive && Input.GetMouseButtonDown(1))
             {
-                _ui.ShowMenu(mp, _mode == PetMode.Pet);
+                _ui.ShowMenu();
                 _menuOpenedAt = Time.unscaledTime;
                 return;
             }
@@ -1848,15 +1817,14 @@ namespace DesktopPet
             if (_expanded)
             {
                 // 由扩展窗口位置反推折叠窗口位置，保证下次呼出时角色还在同一屏幕位置。
-                _collapsedPos = new Vector2(
-                    p.x - (W0 * 0.5f - _charCenterX),
-                    p.y - (H0 * 0.5f - _expandedH * 0.5f));
+                _collapsedPos = p + _petCenter - new Vector2(W0, H0) * 0.5f;
             }
             else
             {
                 _collapsedPos = p;
             }
             _collapsedPosValid = true;
+            if (_expanded && !_trayMenuActive) ApplyOverlay(_ui.CurrentOverlay);
             SaveWindowPosition();
         }
 

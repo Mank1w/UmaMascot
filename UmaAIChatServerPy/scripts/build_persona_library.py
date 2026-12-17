@@ -3,11 +3,11 @@
 输入：
   效果演示/赛马娘官方设定_中文翻译.md          角色官方设定译文，每段以 **日文名（中文译名）** 起头
   UmaAIChat/Assets/DesktopPet/PetCharaNames.cs 收录范围、id、主流译名与别名
-  server/persona/template.md                   通用人设骨架（含 {name}/{user_title}/{profile}）
+  server/persona/template.md                   通用提示词（只进 system prompt，不进人设输入框）
   server/persona/samples_1001.md               特别周专属台词例句
 输出：
-  server/data/persona_library.json             以主流中文译名为键的完整默认人设正文
-  server/persona/default.md                    未命中角色时的兜底模板，恒等于特别周条目
+  server/data/persona_library.json             以主流中文译名为键的角色特有默认正文
+  server/persona/default.md                    未命中角色时的兜底正文，恒等于特别周条目
 """
 from __future__ import annotations
 
@@ -87,7 +87,9 @@ def main() -> None:
             raise ValueError(f"主流译名不一致：{e['jp']} 人设表={cn} 名单={e['cn']}")
         if "{" in profile or "}" in profile:
             raise ValueError("设定译文含花括号：" + e["cn"])
-        text = template.replace("{profile}", profile)
+        # 通用提示词由 PersonaLibrary.common_text 单独注入 system prompt，
+        # 这里只保留角色特有正文，避免设置页人设输入框每段都重复同一套规则。
+        text = profile
         if e["id"] == SAMPLES_ID:
             text += "\n\n" + samples
         if e["cn"] in entries:

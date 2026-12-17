@@ -918,7 +918,7 @@ camY = Lerp(CameraNormalY, ViewerFaceY, k)
 
 `PetTrayIcon.cs`：后台 `Thread` 上注册窗口类并 `CreateWindowEx` 一个**不带 WS_VISIBLE 的顶层消息窗口**（能收广播消息、不进任务栏），跑 `GetMessage` 循环；`Shell_NotifyIconW(NIM_ADD)` 挂图标，`uCallbackMessage = WM_APP+1`。这样完全不改动 Unity 主窗口过程，也不与 UWC 抢窗口句柄。
 
-- 图标优先把 `Resources/horseshoe_rainbow.png` 在主线程盒式缩到 32×32，转 BGRA 后由 `CreateDIBSection`（全 0 的 1bpp AND 掩码）+ `CreateIconIndirect` 生成带 alpha 的 HICON；失败依次回退 exe 内嵌图标（`ExtractIcon`）与 `IDI_APPLICATION`。
+- 初版用 `Resources/horseshoe_rainbow.png` 生成 32×32 的 HICON。2026-12-17 起改用 exe 内嵌应用图标，见 §27。
 - `MSG` 结构补齐末尾 `lPrivate` 字段，避免 x64 下 `GetMessage` 写越界；`WNDCLASSEX` / `NOTIFYICONDATA` 的 `cbSize` 一律用 `Marshal.SizeOf` 计算。
 - 回调分发：`WM_APP+1` 的 `lParam` 低字为 `WM_LBUTTONUP` / `WM_LBUTTONDBLCLK` → `ShowPet`，`WM_RBUTTONUP` → `Menu`；另处理 `WM_CONTEXTMENU` 兼容新版 shell；`WM_TASKBARCREATED` 重新挂图标；`WM_APP+2` 为退出消息（`NIM_DELETE` + `PostQuitMessage`）。
 - 事件只进加锁 `Queue<PetTrayAction>`，由 `PetRuntime.Update` 开头消费并调用 Unity API，托盘线程绝不碰 Unity 对象。
@@ -949,7 +949,7 @@ camY = Lerp(CameraNormalY, ViewerFaceY, k)
 
 验证：Unity 批处理编译退出码 0、0 个 `error CS`（`verification\tray_autostart_compile.log`）；Win64 构建成功（`verification\tray_autostart_build.log`，`Assembly-CSharp.dll` 已更新）。
 
-**需 GUI 实机确认**：菜单七行完整、蹄铁明暗与注册表一致且重启后保留；点「最小化」后窗口与 3D 模型消失、托盘出现虹之蹄铁图标；托盘左键直接恢复桌宠、右键恢复并弹出菜单（不被失焦逻辑立即收起）；开机启动开启后本机重新启动能自动拉起 exe；退出后托盘图标不残留。
+**需 GUI 实机确认**：菜单七行完整、蹄铁明暗与注册表一致且重启后保留；点「最小化」后窗口与 3D 模型消失、托盘保留应用图标；托盘左键直接恢复桌宠、右键恢复并弹出菜单（不被失焦逻辑立即收起）；开机启动开启后本机重新启动能自动拉起 exe；退出后托盘图标不残留。
 
 ### 24.5 BUG 修复：最小化后应用"凭空消失"（2026-12-13 晚）
 
@@ -1048,3 +1048,9 @@ camY = Lerp(CameraNormalY, ViewerFaceY, k)
 | `PetRuntime.cs` | `PullProactive` 改走 PetLocalHttp；删 `UnityEngine.Networking` using |
 
 **验证**：编译 0 `error CS`、`Exiting batchmode successfully now!`（`verification\proxy_fix_compile.log`）；Win64 构建成功 `[DesktopPet] 构建完成`（`verification\proxy_fix_build.log`），产物 `Assembly-CSharp.dll` 时间戳已更新、内含 `PetLocalHttp`，`server\server.exe` 随包。待 GUI 实机确认：开系统代理状态下双击 exe，服务端正常拉起、对话可用。
+
+## 27. 任务栏和托盘共用应用图标（2026-12-17 修订）
+
+查看器任务栏、exe 和托盘统一使用原有的 Q 版东海帝皇。Unity 默认应用图标在 `ProjectSettings/ProjectSettings.asset` 中引用 `Assets/Resources/text2D/appUI.png`。右键菜单继续使用虹之蹄铁指示开关状态。
+
+单桌宠和双桌宠都调用 `PetTrayIcon.Init(tooltip)`。托盘线程调用 `ExtractIconExW` 从当前 exe 第 0 组提取系统小图标。资源管理器重启时复用句柄，线程退出时释放。提取失败时使用共享的 `IDI_APPLICATION`。桌宠模式仍隐藏任务栏按钮，查看器模式显示。

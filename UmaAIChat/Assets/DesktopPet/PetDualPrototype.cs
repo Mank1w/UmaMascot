@@ -66,7 +66,7 @@ namespace DesktopPet
             if (!_region.Apply()) { Fail("initial region"); yield break; }
             _window.windowSize = _work.size;
             _window.windowPosition = _work.position;
-            PetTrayIcon.Init("双桌宠 P0 · 右键菜单", Resources.Load<Texture2D>("horseshoe_rainbow"));
+            PetTrayIcon.Init("双桌宠 P0 · 右键菜单");
             PetWindowStyle.SetShowInTaskbar(interactiveTest || !PetTrayIcon.IsRunning);
 
             while (UmaViewerMain.Instance == null || UmaViewerMain.Instance.Characters.Count == 0 ||

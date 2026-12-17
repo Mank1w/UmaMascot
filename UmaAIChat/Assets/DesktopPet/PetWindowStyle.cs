@@ -51,6 +51,39 @@ namespace DesktopPet
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Point { public int x, y; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Bounds { public int left, top, right, bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MonitorInfo
+        {
+            public int size;
+            public Bounds monitor, work;
+            public uint flags;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(Point point, uint flags);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int index);
+
+        /// <summary>按角色中心找最近显示器，排除任务栏。UWC 原点在主屏左下，Win32 在左上。</summary>
+        public static Rect WorkArea(Vector2 center)
+        {
+#if UNITY_STANDALONE_WIN && !UNITY_EDITOR
+            int height = GetSystemMetrics(1); // SM_CYSCREEN
+            var point = new Point { x = Mathf.RoundToInt(center.x), y = height - Mathf.RoundToInt(center.y) };
+            var info = new MonitorInfo { size = Marshal.SizeOf(typeof(MonitorInfo)) };
+            if (GetMonitorInfoW(MonitorFromPoint(point, 2), ref info)) // MONITOR_DEFAULTTONEAREST
+                return Rect.MinMaxRect(info.work.left, height - info.work.bottom,
+                    info.work.right, height - info.work.top);
+#endif
+            return new Rect(0, 0, Screen.currentResolution.width, Screen.currentResolution.height);
+        }
+
         private static IntPtr _mainWindow = IntPtr.Zero;
 
         /// <summary>缓存过的 Unity 主窗口句柄；隐藏期间依然有效。</summary>

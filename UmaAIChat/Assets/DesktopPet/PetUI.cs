@@ -54,7 +54,9 @@ namespace DesktopPet
 
         private PetConfigData _cfg;
         private RectTransform _root;
+        private Canvas _canvas;
         private CanvasScaler _scaler;
+        private RectTransform _viewerPanel;
 
         private RectTransform _bubbleRoot;
         private CanvasGroup _bubbleGroup;
@@ -79,6 +81,8 @@ namespace DesktopPet
         private Image _menuAutoStartIcon;
         private GameObject _menuAutoStartRow;
         private GameObject _menuMinimizeRow;
+        private RectTransform _menuSeparator;
+        private RectTransform _menuQuit;
 
         private RectTransform _viewerBar;
         private RectTransform _toastRoot;
@@ -122,8 +126,31 @@ namespace DesktopPet
         private string _libraryKind = "action";
         private string _libraryQuery = "";
         private int _libraryPage;
-        private bool _settingsSeparate;
-        private float _settingsHeight;
+        private int _settingsRequestSerial;
+        private int _libraryRequestSerial;
+
+        // 自定义 LLM：API 地址预设 / 模型列表下拉浮层
+        private RectTransform _llmDropdown;
+        private RectTransform _llmDropdownContent;
+        private InputField _llmDropdownSearch;
+        private Text _llmDropdownTitle;
+        private string[] _llmDropdownItems = new string[0];
+        private string _llmDropdownTarget = "";
+        private bool _llmDropdownLoading;
+        private int _llmDropdownSerial;
+
+        /// <summary>只列 OpenAI 兼容端点：显示名|API 地址。</summary>
+        private static readonly string[] LlmEndpointPresets = {
+            "DeepSeek|https://api.deepseek.com/v1",
+            "Qwen 阿里云百炼|https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "ChatGPT / OpenAI|https://api.openai.com/v1",
+            "Moonshot 月之暗面|https://api.moonshot.cn/v1",
+            "智谱 GLM|https://open.bigmodel.cn/api/paas/v4",
+            "硅基流动 SiliconFlow|https://api.siliconflow.cn/v1",
+            "火山方舟 豆包|https://ark.cn-beijing.volces.com/api/v3",
+            "Groq|https://api.groq.com/openai/v1",
+        };
+
         private float _sy;
 
         // 记忆管理面板
@@ -132,24 +159,24 @@ namespace DesktopPet
         private ScrollRect _memoryScroll;
         private Text _memoryCountLabel;
         private Text _memoryScopeLabel;
+        private Text _memoryLength;
         private InputField _memoryInput;
         private MemoryView _memoryView;
+        private readonly List<(Text text, Text meta, RectTransform delete)> _memoryRows =
+            new List<(Text, Text, RectTransform)>();
+        private float _memoryScale;
         private bool _memoryAllRoles;
         private int _memoryTtlDays;
         private int _memoryRequestSerial;
         private bool _memoryBusy;
-        private float _settingsScrollBeforeMemory;
 
         private bool _petMode;
         private bool _chatOpen;
         private bool _inputFocusedLastFrame;
-        private bool _expanded;
         private bool _uiOnRight = true;
         private int _layoutW;
         private int _layoutH;
-        private int _expandedW;
-        private int _expandedH;
-        private float _menuY;
+        private bool _viewerTray;
         private Rect _uiRect;
         private int _lastW;
         private int _lastH;
@@ -161,6 +188,9 @@ namespace DesktopPet
             public bool fromUser;
             public string text;
             public string tokenLabel;
+            /// <summary>Unix 秒；0 表示旧记录，不显示时间小字。</summary>
+            public long time;
+            public float width;
             public float top;
             public float height;
         }
@@ -176,7 +206,9 @@ namespace DesktopPet
             public int boundId;   // 当前绑定的消息 id，0 表示空闲
         }
 
-        private const float TokenLineHeight = 16f;
+        private const float TokenLineHeight = 20f;
+        /// <summary>日期变更时重绑可见行，让「昨天 / 今天」跨午夜后自动更新。</summary>
+        private DateTime _metaDate = DateTime.MinValue;
         private int _rowSeq;
         private readonly List<RowView> _rowViews = new List<RowView>();
         private readonly Stack<RowView> _rowViewPool = new Stack<RowView>();
@@ -191,6 +223,8 @@ namespace DesktopPet
         private float _chatHeight;
         private float _chatScale;
         private float _chatWidth;
+        private bool _chatDirty;
+        private bool ChatVisible => _chatOpen && _chatRoot.gameObject.activeInHierarchy && !Suspended;
 
         public bool IsBuilt { get { return _root != null; } }
         public bool IsChatOpen { get { return _chatOpen; } }
@@ -223,14 +257,13 @@ namespace DesktopPet
             var go = new GameObject("[DesktopPet]Canvas",
                 typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
             go.transform.SetParent(transform, false);
-            var canvas = go.GetComponent<Canvas>();
+            var canvas = _canvas = go.GetComponent<Canvas>();
             canvas.renderMode = RenderMode.ScreenSpaceOverlay;
             canvas.sortingOrder = 100;
             var scaler = go.GetComponent<CanvasScaler>();
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ConstantPixelSize;
             scaler.scaleFactor = 1f;
             _scaler = scaler;
-            ApplyScale();
             _root = go.GetComponent<RectTransform>();
 
             BuildBubble();
@@ -245,17 +278,15 @@ namespace DesktopPet
             BuildToast();
             _history = history ?? new PetChatHistory();
             if (!_history.Load(item => _rows.Add(new MessageRow {
-                id = ++_rowSeq, fromUser = item.fromUser, text = item.text, tokenLabel = item.tokenLabel ?? ""
+                id = ++_rowSeq, fromUser = item.fromUser, text = item.text,
+                tokenLabel = item.tokenLabel ?? "", time = item.time
             })))
                 PetLog.Write("Chat history: some entries could not be loaded.");
 
-            _expandedW = cfg.PetExpandedWidth;
-            _expandedH = cfg.PetExpandedHeight;
-            _uiRect = new Rect(0f, 0f, 220f, 200f);
+            _uiRect = Rect.zero;
             _layoutW = Screen.width;
             _layoutH = Screen.height;
-            _lastW = Screen.width;
-            _lastH = Screen.height;
+            ApplyScale(Screen.width, Screen.height);
         }
 
         private void Update()
@@ -264,11 +295,9 @@ namespace DesktopPet
             if ((Screen.width != _lastW || Screen.height != _lastH) &&
                 Screen.width > 0 && Screen.height > 0)
             {
-                _lastW = Screen.width;
-                _lastH = Screen.height;
                 _layoutW = Screen.width;
                 _layoutH = Screen.height;
-                ApplyScale();
+                ApplyScale(Screen.width, Screen.height);
                 ApplyLayout();
             }
 
@@ -277,7 +306,7 @@ namespace DesktopPet
             // 桌宠呼出的输入界面与查看器常驻面板共用此逻辑。
             bool focused = _input != null && _input.isFocused;
             bool enterPressed = Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter);
-            if (_chatOpen && _input != null && enterPressed && (focused || _inputFocusedLastFrame))
+            if (ChatVisible && !IsMenuOpen && enterPressed && (focused || _inputFocusedLastFrame))
             {
                 Submit();
             }
@@ -302,6 +331,7 @@ namespace DesktopPet
 
             _bubbleText = PetTheme.Label(bg.transform, "Text", string.Empty, 24, PetTheme.TextMain, TextAnchor.MiddleCenter);
             PetTheme.Stretch(_bubbleText.rectTransform, Vector2.zero, Vector2.one, new Vector2(24, 16), new Vector2(-24, -16));
+            PetTheme.FitLabel(_bubbleText, 15);
 
             var tail = PetTheme.Label(_bubbleRoot, "Tail", "▼", 22, PetTheme.BubbleBg, TextAnchor.MiddleCenter);
             PetTheme.Place(tail.rectTransform, new Vector2(0.5f, 0f), new Vector2(0.5f, 1f),
@@ -313,6 +343,7 @@ namespace DesktopPet
 
         public void ShowBubble(string text, float seconds)
         {
+            if (!_petMode || Suspended || _chatOpen || IsMenuOpen) return;
             if (_bubbleRoot == null || string.IsNullOrEmpty(text)) return;
             if (_bubbleCo != null) StopCoroutine(_bubbleCo);
             _bubbleCo = StartCoroutine(BubbleRoutine(text, Mathf.Max(1f, seconds)));
@@ -333,16 +364,10 @@ namespace DesktopPet
             }
             _bubbleGroup.alpha = 1f;
 
-            _bubbleRoot.sizeDelta = new Vector2(_bubbleRoot.sizeDelta.x, 110);
+            _bubbleRoot.sizeDelta = new Vector2(_bubbleRoot.sizeDelta.x, 96);
             yield return new WaitForSeconds(0.7f);
 
-            _bubbleDots.SetActive(false);
-            _bubbleText.text = text;
-            _bubbleText.gameObject.SetActive(true);
-            float h = Mathf.Clamp(_bubbleText.preferredHeight + 40f, 90f, 220f);
-            _bubbleRoot.sizeDelta = new Vector2(_bubbleRoot.sizeDelta.x, h);
-
-            yield return new WaitForSeconds(seconds);
+            yield return BubblePages(text, seconds);
 
             for (float t = 0f; t < fade; t += Time.unscaledDeltaTime)
             {
@@ -351,6 +376,31 @@ namespace DesktopPet
             }
             _bubbleRoot.gameObject.SetActive(false);
             _bubbleCo = null;
+        }
+
+        private IEnumerator BubblePages(string text, float seconds)
+        {
+            _bubbleDots.SetActive(false);
+            _bubbleText.text = text;
+            _bubbleText.gameObject.SetActive(true);
+            float h = Mathf.Clamp(_bubbleText.preferredHeight + 40f, 90f, Mathf.Min(220f, _uiRect.height - 38f));
+            _bubbleRoot.sizeDelta = new Vector2(_bubbleRoot.sizeDelta.x, h);
+
+            // 超长主动消息按实际换行分页，避免气泡尾巴或末行伸出透明窗口。
+            while (true)
+            {
+                var gen = _bubbleText.cachedTextGenerator;
+                gen.Populate(text, _bubbleText.GetGenerationSettings(_bubbleText.rectTransform.rect.size));
+                int shown = gen.characterCountVisible;
+                if (shown <= 0 || shown >= text.Length) break;
+                if (char.IsLowSurrogate(text[shown])) --shown;
+                if (shown == 0) break;
+                _bubbleText.text = text.Substring(0, shown);
+                yield return new WaitForSeconds(Mathf.Min(5f, seconds));
+                text = text.Substring(shown).TrimStart();
+                _bubbleText.text = text;
+            }
+            yield return new WaitForSeconds(seconds);
         }
 
         public void HideBubble()
@@ -379,8 +429,9 @@ namespace DesktopPet
             header.rectTransform.offsetMax = new Vector2(0f, 0f);
 
             var title = PetTheme.Label(header.transform, "Title", _cfg.CharacterName, 22, PetTheme.TextMain);
-            PetTheme.Place(title.rectTransform, new Vector2(0f, 0.5f), new Vector2(0f, 0.5f),
-                new Vector2(260, 48), new Vector2(18, 0));
+            PetTheme.Stretch(title.rectTransform, Vector2.zero, Vector2.one,
+                new Vector2(18, 8), new Vector2(-64, -8));
+            PetTheme.FitLabel(title);
             _chatTitle = title;
 
             var close = PetTheme.Button(header.transform, "Close", "×", PetTheme.InputBg, PetTheme.TextMain, 26,
@@ -392,13 +443,15 @@ namespace DesktopPet
             var scrollGo = PetTheme.Node(_chatRoot, "Scroll");
             scrollGo.anchorMin = Vector2.zero;
             scrollGo.anchorMax = Vector2.one;
-            scrollGo.offsetMin = new Vector2(14f, 84f);
+            scrollGo.offsetMin = new Vector2(14f, 92f);
             scrollGo.offsetMax = new Vector2(-14f, -72f);
             PetTheme.ScrollHitArea(scrollGo);
             _scroll = scrollGo.gameObject.AddComponent<ScrollRect>();
             _scroll.horizontal = false;
             _scroll.vertical = true;
             _scroll.movementType = ScrollRect.MovementType.Clamped;
+            _scroll.scrollSensitivity = 54f;
+            _scroll.inertia = false;
             _scroll.onValueChanged.AddListener(_ => OnChatScroll());
 
             var viewport = PetTheme.Node(scrollGo, "Viewport");
@@ -418,8 +471,8 @@ namespace DesktopPet
             thinking.rectTransform.anchorMin = new Vector2(0f, 0f);
             thinking.rectTransform.anchorMax = new Vector2(1f, 0f);
             thinking.rectTransform.pivot = new Vector2(0f, 0f);
-            thinking.rectTransform.offsetMin = new Vector2(20f, 66f);
-            thinking.rectTransform.offsetMax = new Vector2(-20f, 86f);
+            thinking.rectTransform.offsetMin = new Vector2(20f, 64f);
+            thinking.rectTransform.offsetMax = new Vector2(-20f, 90f);
             _thinking = thinking.gameObject;
             _thinking.SetActive(false);
 
@@ -455,11 +508,39 @@ namespace DesktopPet
             return m.ToString(m >= 10f ? "0" : "0.0", CultureInfo.InvariantCulture) + "M";
         }
 
-        /// <summary>以当前 viewport 的实际逻辑宽度测量一条消息的气泡尺寸与行高。</summary>
-        private Vector2 MeasureRow(string text, string tokenLabel)
+        /// <summary>
+        /// 消息时间小字：今天只写时分，昨天 / 前天写相对日，今年省去年份，往年写完整日期。
+        /// time 为 Unix 秒，0（旧记录）返回空串。
+        /// </summary>
+        public static string FormatChatTime(long time)
         {
-            float containerW = _chatWidth > 10f ? _chatWidth : 480f;
-            float maxW = Mathf.Max(160f, containerW * 0.74f);
+            if (time <= 0) return string.Empty;
+            DateTime value;
+            try { value = DateTimeOffset.FromUnixTimeSeconds(time).LocalDateTime; }
+            catch (ArgumentOutOfRangeException) { return string.Empty; }
+            DateTime today = DateTime.Now.Date;
+            DateTime day = value.Date;
+            string hm = value.ToString("HH:mm", CultureInfo.InvariantCulture);
+            if (day == today) return hm;
+            if (day == today.AddDays(-1)) return "昨天 " + hm;
+            if (day == today.AddDays(-2)) return "前天 " + hm;
+            if (day.Year == today.Year)
+                return value.ToString("MM-dd", CultureInfo.InvariantCulture) + " " + hm;
+            return value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " " + hm;
+        }
+
+        /// <summary>小字行：时间在前，token 以「 · 」跟上；没有时间时整行隐藏。</summary>
+        private static string FormatMeta(MessageRow row)
+        {
+            string time = FormatChatTime(row.time);
+            if (time.Length == 0) return string.Empty;
+            return string.IsNullOrEmpty(row.tokenLabel) ? time : time + " · " + row.tokenLabel;
+        }
+
+        /// <summary>以当前 viewport 的实际逻辑宽度测量一条消息的气泡尺寸与行高。</summary>
+        private Vector2 MeasureRow(string text, string metaLabel)
+        {
+            float maxW = Mathf.Min(_chatWidth, Mathf.Max(160f, _chatWidth * 0.74f));
             // 重载整个聊天记录时也只创建一个测量对象。
             if (_measureProbe == null)
             {
@@ -469,11 +550,13 @@ namespace DesktopPet
             }
             var probe = _measureProbe;
             probe.text = text;
-            probe.rectTransform.sizeDelta = new Vector2(maxW - 28f, 0f);
-            float w = Mathf.Clamp(probe.preferredWidth + 28f, 80f, maxW);
-            float h = Mathf.Max(46f, probe.preferredHeight + 24f);
+            // 先确定最终宽度，再用和实际标签完全相同的内宽测高。预留一个物理像素，
+            // 防止分数缩放下刚好贴边的最后一个字或标点被挤到下一行。
+            float w = Mathf.Clamp(Mathf.Ceil(probe.preferredWidth + 1f / probe.pixelsPerUnit) + 28f, 80f, maxW);
+            probe.rectTransform.sizeDelta = new Vector2(w - 28f, 0f);
+            float h = Mathf.Max(46f, Mathf.Ceil(probe.preferredHeight) + 24f);
             probe.text = "";
-            float rowH = h + 12f + (string.IsNullOrEmpty(tokenLabel) ? 0f : TokenLineHeight);
+            float rowH = h + 12f + (string.IsNullOrEmpty(metaLabel) ? 0f : TokenLineHeight);
             return new Vector2(w, rowH);
         }
 
@@ -481,29 +564,35 @@ namespace DesktopPet
         public int AppendMessage(bool fromUser, string text, string tokenLabel = "")
         {
             if (_content == null || string.IsNullOrEmpty(text)) return 0;
-            EnsureChatLayout();
-            CaptureChatAnchor();
-            if (!_history.Append(fromUser, text, tokenLabel))
+            long now = DateTimeOffset.Now.ToUnixTimeSeconds();
+            if (!_history.Append(fromUser, text, tokenLabel, now))
                 ShowToast("聊天记录保存失败，本条仅在本次运行中显示");
 
             int id = ++_rowSeq;
-            float top = ContentHeight();
-            var size = MeasureRow(text, tokenLabel);
-            _rows.Add(new MessageRow
+            var row = new MessageRow
             {
                 id = id, fromUser = fromUser, text = text,
-                tokenLabel = string.IsNullOrEmpty(tokenLabel) ? "" : tokenLabel,
-                top = top, height = size.y,
-            });
-            // 行数据不持有 Unity 对象；气泡尺寸在绑定时按 w 复算。
-            _rowWidths[id] = size.x;
+                tokenLabel = tokenLabel ?? "", time = now
+            };
+            // 切换窗口或浏览子页时仍可收到回复。隐藏的 Text 取不到实际画布缩放。
+            if (!ChatVisible || _scroll.viewport.rect.width < 80f || _scroll.viewport.rect.height <= 0f)
+            {
+                _rows.Add(row);
+                _chatDirty = true;
+                return id;
+            }
+            EnsureChatLayout();
+            CaptureChatAnchor();
+            var size = MeasureRow(text, FormatMeta(row));
+            row.width = size.x;
+            row.top = ContentHeight();
+            row.height = size.y;
+            _rows.Add(row);
             ApplyContentHeight();
             RestoreChatAnchor();
             BindVisibleRows();
             return id;
         }
-
-        private readonly Dictionary<int, float> _rowWidths = new Dictionary<int, float>();
 
         /// <summary>回复到达后，在对应消息下补上本轮 token（仅改数据 + 从受影响行起重算）。</summary>
         public void SetRowTokens(int id, string label)
@@ -514,8 +603,10 @@ namespace DesktopPet
                 var r = _rows[i];
                 if (r.id != id || !string.IsNullOrEmpty(r.tokenLabel)) continue;
                 CaptureChatAnchor();
+                bool hadMeta = FormatMeta(r).Length > 0;
                 r.tokenLabel = label;
-                r.height += TokenLineHeight;
+                // 新记录已有时间小字时 token 只是追加在同一行，不再额外占一行。
+                if (!hadMeta && FormatMeta(r).Length > 0) r.height += TokenLineHeight;
                 ReflowFrom(i);
                 RestoreChatAnchor();
                 BindVisibleRows(true);
@@ -561,7 +652,7 @@ namespace DesktopPet
 
         private void CaptureChatAnchor()
         {
-            if (_content == null || !_chatOpen || Suspended || _chatWidth <= 10f) return;
+            if (_content == null || !ChatVisible || _chatDirty || _chatWidth <= 10f) return;
             float offset = Mathf.Clamp(_content.anchoredPosition.y, 0f, MaxOffset());
             _followBottom = (MaxOffset() - offset) <= 24f;
             if (_followBottom)
@@ -604,7 +695,7 @@ namespace DesktopPet
 
         private void OnChatScroll()
         {
-            if (!_chatOpen || Suspended || _content == null || _scaler == null) return;
+            if (!ChatVisible || _content == null || _scaler == null) return;
             if (EnsureChatLayout()) return;
             CaptureChatAnchor();
             BindVisibleRows();
@@ -642,19 +733,20 @@ namespace DesktopPet
             view.bubble.anchorMin = view.bubble.anchorMax = new Vector2(user ? 1f : 0f, 1f);
             view.bubble.pivot = new Vector2(user ? 1f : 0f, 1f);
             view.bubble.GetComponent<Image>().color = user ? PetTheme.UserBubble : PetTheme.CharaBubble;
-            float w = _rowWidths.TryGetValue(row.id, out var width) ? width : 320f;
-            float bubbleH = row.height - 12f - (string.IsNullOrEmpty(row.tokenLabel) ? 0f : TokenLineHeight);
-            view.bubble.sizeDelta = new Vector2(w, Mathf.Max(46f, bubbleH));
+            string meta = FormatMeta(row);
+            float bubbleH = row.height - 12f - (string.IsNullOrEmpty(meta) ? 0f : TokenLineHeight);
+            view.bubble.sizeDelta = new Vector2(row.width, bubbleH);
             view.label.text = row.text ?? "";
             view.label.alignment = TextAnchor.UpperLeft;
-            bool showToken = !string.IsNullOrEmpty(row.tokenLabel);
-            view.token.gameObject.SetActive(showToken);
-            if (showToken)
+            bool showMeta = meta.Length > 0;
+            view.token.gameObject.SetActive(showMeta);
+            if (showMeta)
             {
-                view.token.text = row.tokenLabel;
+                view.token.text = meta;
                 view.token.alignment = user ? TextAnchor.MiddleRight : TextAnchor.MiddleLeft;
                 float ax = user ? 1f : 0f;
                 view.token.rectTransform.anchorMin = view.token.rectTransform.anchorMax = new Vector2(ax, 1f);
+                view.token.rectTransform.pivot = new Vector2(ax, 1f);
                 view.token.rectTransform.anchoredPosition = new Vector2(0f, -bubbleH - 2f);
             }
             view.go.SetActive(true);
@@ -662,7 +754,7 @@ namespace DesktopPet
 
         private void BindVisibleRows(bool force = false)
         {
-            if (!_chatOpen || _content == null || _scroll == null || _chatWidth <= 10f) return;
+            if (!ChatVisible || _content == null || _scroll == null || _chatWidth <= 10f) return;
             float offset = Mathf.Clamp(_content.anchoredPosition.y, 0f, MaxOffset());
             float vh = ViewportHeight();
             float top = offset - 2f * 60f;
@@ -718,11 +810,13 @@ namespace DesktopPet
         // 仅在可见且尺寸有效时测量。首页恢复与窗口切换都使用上一次有效的滚动锚点。
         private bool EnsureChatLayout()
         {
-            if (!_chatOpen || Suspended || _scroll == null) return false;
+            if (!ChatVisible || _scroll == null) return false;
             var rect = _scroll.viewport.rect;
-            if (rect.width <= 10f || rect.height <= 0f) return false;
-            float scale = _scaler.scaleFactor;
-            if (_chatWidth == rect.width && _chatHeight == rect.height && _chatScale == scale) return false;
+            if (rect.width < 80f || rect.height <= 0f) return false;
+            // CanvasScaler 的目标值可能比实际画布早一帧改变；缓存只使用已生效的缩放。
+            float scale = _canvas.scaleFactor;
+            if (!_chatDirty && _chatWidth == rect.width && _chatHeight == rect.height && _chatScale == scale) return false;
+            _chatDirty = false;
             _chatWidth = rect.width;
             _chatHeight = rect.height;
             _chatScale = scale;
@@ -730,8 +824,8 @@ namespace DesktopPet
             for (int i = 0; i < _rows.Count; i++)
             {
                 var r = _rows[i];
-                var size = MeasureRow(r.text, r.tokenLabel);
-                _rowWidths[r.id] = size.x;
+                var size = MeasureRow(r.text, FormatMeta(r));
+                r.width = size.x;
                 r.top = y;
                 r.height = size.y;
                 y += r.height;
@@ -744,7 +838,16 @@ namespace DesktopPet
 
         private void LateUpdate()
         {
+            if (Suspended) return;
             EnsureChatLayout();
+            // 跨午夜后「昨天 / 今天」文案需要更新；行高不变，只重绑可见行。
+            DateTime today = DateTime.Now.Date;
+            if (_metaDate != today)
+            {
+                _metaDate = today;
+                BindVisibleRows(true);
+            }
+            if (IsMemoryPanelOpen && _memoryScale != _canvas.scaleFactor) LayoutMemoryRows();
         }
 
         public void SetThinking(bool on)
@@ -758,7 +861,7 @@ namespace DesktopPet
         /// <summary>一次提交只触发一次；等待回复时保留草稿，重复回车不重复提交（§3.2.4）。</summary>
         private void Submit()
         {
-            if (_input == null) return;
+            if (_input == null || !ChatVisible || IsMenuOpen) return;
             var text = _input.text;
             if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(text.Trim())) return;
             if (_waitingReply) return;  // 等待回复时保留输入，重复点击 / 回车不清草稿。
@@ -799,14 +902,15 @@ namespace DesktopPet
         private IEnumerator RefocusInput()
         {
             yield return null;
-            if (_input != null && _chatOpen) _input.ActivateInputField();
+            if (_input != null && ChatVisible && !IsMenuOpen) _input.ActivateInputField();
         }
 
         public void OpenChat()
         {
             _chatOpen = true;
-            if (_chatRoot != null) _chatRoot.gameObject.SetActive(true);
+            if (_chatRoot != null) _chatRoot.gameObject.SetActive(_viewerPanel == null);
             HideBubble();
+            if (!ChatVisible) return;
             EnsureChatLayout();
             RestoreChatAnchor();
             BindVisibleRows();
@@ -816,6 +920,7 @@ namespace DesktopPet
         {
             CaptureChatAnchor();
             _chatOpen = false;
+            _inputFocusedLastFrame = false;
             if (_chatRoot != null) _chatRoot.gameObject.SetActive(false);
         }
 
@@ -832,6 +937,7 @@ namespace DesktopPet
         public const float MenuContentHeight = 384f;
         private const float MenuItemHeight = 48f;
         private const float MenuRowStep = 52f;
+        public const float ViewerMenuHeight = MenuContentHeight - 2f * MenuRowStep;
         private const float MenuTop = 6f;
 
         /// <summary>第 i 行菜单项的顶部 y（相对菜单顶端，向下为负）。</summary>
@@ -891,7 +997,8 @@ namespace DesktopPet
             img.sprite = null;
             img.color = PetTheme.MenuSeparator;
             img.raycastTarget = false;
-            PetTheme.Place(go.GetComponent<RectTransform>(),
+            _menuSeparator = go.GetComponent<RectTransform>();
+            PetTheme.Place(_menuSeparator,
                 new Vector2(0f, 1f), new Vector2(0f, 1f),
                 new Vector2(MenuWidth - 28f, 1f), new Vector2(14f, y));
         }
@@ -1007,27 +1114,31 @@ namespace DesktopPet
 
             MenuSeparator(inner.transform, MenuRowY(6));
 
-            MenuButton(inner.transform, "Quit", "关闭", MenuRowY(6) - 8f, false, () =>
+            _menuQuit = MenuButton(inner.transform, "Quit", "关闭", MenuRowY(6) - 8f, false, () =>
             {
                 HideMenu();
                 if (OnRequestQuit != null) OnRequestQuit();
-            });
+            }).GetComponent<RectTransform>();
 
             _menuRoot.gameObject.SetActive(false);
         }
 
-        public void ShowMenu(Vector2 screenPos, bool petMode)
+        public void ShowMenu(bool fromTray = false)
         {
-            if (_menuRoot == null) return;
-            _petMode = petMode;
+            if (_menuRoot == null || (!_petMode && !(fromTray && _viewerTray))) return;
+            bool petMode = _petMode;
             // 桌宠下菜单与对话面板共用同一块 UI 区。先收起面板再弹菜单，
             // 否则菜单会压在面板左上角（实机反馈的重叠问题）；历史消息仍保留在滚动容器中。
-            _restoreChatAfterMenu = petMode && _chatOpen;
-            if (_restoreChatAfterMenu) CloseChat();
+            if (!IsMenuOpen) _restoreChatAfterMenu = petMode && _chatOpen;
+            if (petMode && _chatOpen) CloseChat();
+            _menuRoot.SetAsLastSibling();
             if (_menuPrimaryLabel != null) _menuPrimaryLabel.text = petMode ? "查看器" : "桌宠";
             // 开机启动 / 最小化是桌宠模式的菜单项；查看器里不显示。
             if (_menuAutoStartRow != null) _menuAutoStartRow.SetActive(petMode);
             if (_menuMinimizeRow != null) _menuMinimizeRow.SetActive(petMode);
+            float sepY = MenuRowY(petMode ? 6 : 4);
+            _menuSeparator.anchoredPosition = new Vector2(14, sepY);
+            _menuQuit.anchoredPosition = new Vector2(2, sepY - 8f);
             RefreshMenuToggles();
             _menuRoot.gameObject.SetActive(true);
             HideBubble();
@@ -1097,6 +1208,7 @@ namespace DesktopPet
             var bg = PetTheme.Panel(_toastRoot, "Bg", PetTheme.BubbleBg);
             PetTheme.Stretch(bg.rectTransform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
             _toastText = PetTheme.Label(bg.transform, "Text", string.Empty, 18, PetTheme.TextMain, TextAnchor.MiddleCenter);
+            PetTheme.FitLabel(_toastText);
             PetTheme.Stretch(_toastText.rectTransform, Vector2.zero, Vector2.one,
                 new Vector2(14, 8), new Vector2(-14, -8));
             _toastRoot.gameObject.SetActive(false);
@@ -1109,7 +1221,7 @@ namespace DesktopPet
             _costumeBar = PetTheme.Node(_root, "CostumeBar");
             PetTheme.Place(_costumeBar, new Vector2(1f, 0f), new Vector2(1f, 0f),
                 new Vector2(560, 56), new Vector2(-24, 16));
-            var bg = PetTheme.Panel(_costumeBar, "Bg", PetTheme.PanelBg);
+            var bg = PetTheme.Panel(_costumeBar, "Bg", PetTheme.PanelBg, true);
             PetTheme.Stretch(bg.rectTransform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
             _costumeBar.gameObject.SetActive(false);
         }
@@ -1120,16 +1232,13 @@ namespace DesktopPet
             if (_costumeBar == null || ids == null) return;
             foreach (var b in _costumeButtons)
             {
-                if (b != null) Destroy(b.gameObject);
+                if (b == null) continue;
+                b.gameObject.SetActive(false);
+                Destroy(b.gameObject);
             }
             _costumeButtons.Clear();
             _costumeIds = new List<string>(ids);
             _costumeChara = chara;
-
-            float width = Mathf.Min(760f, Mathf.Max(240f, ids.Count * 140f + 16f));
-            _costumeBar.sizeDelta = new Vector2(width, 56f);
-            float bw = Mathf.Max(80f, Mathf.Min(150f,
-                (width - 16f) / Mathf.Max(1, ids.Count) - 8f));
 
             for (int i = 0; i < ids.Count; i++)
             {
@@ -1137,12 +1246,28 @@ namespace DesktopPet
                 var btn = PetTheme.Button(_costumeBar, "Costume" + i, CostumeLabel(id),
                     PetTheme.PanelHeader, PetTheme.TextMain, 15,
                     () => { if (OnSelectCostume != null) OnSelectCostume(id); });
-                PetTheme.Place(btn.GetComponent<RectTransform>(),
-                    new Vector2(0f, 0.5f), new Vector2(0f, 0.5f),
-                    new Vector2(bw, 40f), new Vector2(8f + i * (bw + 8f), 0f));
                 _costumeButtons.Add(btn);
             }
+            LayoutCostumes(_lastW / _scaler.scaleFactor);
             SetCostumeSelection(current);
+        }
+
+        private void LayoutCostumes(float width)
+        {
+            int count = _costumeButtons.Count;
+            _costumeBar.gameObject.SetActive(!_petMode && count > 0);
+            if (_petMode || count == 0) return;
+            // 当前目录最多六套。保留与聊天区的间隔，放不下的额外服装另起一行。
+            const float gap = 8f;
+            float available = width - _chatRoot.rect.width - 30f - 18f - 24f;
+            int cols = Mathf.Clamp(Mathf.FloorToInt((available - gap) / 100f), 1, count);
+            float step = Mathf.Min(152f, (available - gap) / cols);
+            float height = step < 124f ? 62f : 50f;
+            int rows = (count + cols - 1) / cols;
+            _costumeBar.sizeDelta = new Vector2(step * cols + gap, (height + gap) * rows + gap);
+            for (int i = 0; i < count; ++i)
+                SetRow((RectTransform)_costumeButtons[i].transform, gap + (i % cols) * step,
+                    step - gap, height, gap + (i / cols) * (height + gap));
         }
 
         public void SetCostumeSelection(string id)
@@ -1207,6 +1332,7 @@ namespace DesktopPet
             _settingsContent.sizeDelta = Vector2.zero;
             _settingsContent.anchoredPosition = Vector2.zero;
             scroll.content = _settingsContent;
+            BuildLlmDropdown();
             _settingsPanel.gameObject.SetActive(false);
         }
 
@@ -1221,6 +1347,7 @@ namespace DesktopPet
             var bar = PetTheme.Panel(_settingsContent, "Sec", PetTheme.PanelHeader);
             SetRow(bar.rectTransform, 0, 480, 34, _sy);
             var t = PetTheme.Label(bar.transform, "Text", name, 17, PetTheme.TextMain);
+            PetTheme.FitLabel(t);
             PetTheme.Stretch(t.rectTransform, Vector2.zero, Vector2.one, new Vector2(12, 4), new Vector2(-12, -4));
             _sy += 40;
         }
@@ -1229,6 +1356,9 @@ namespace DesktopPet
         {
             var t = PetTheme.Label(_settingsContent, "L", text, size, color);
             SetRow(t.rectTransform, 0, 480, h, _sy);
+            h = Mathf.Max(h, Mathf.Ceil(t.preferredHeight) + 2f);
+            t.rectTransform.sizeDelta = new Vector2(480, h);
+            PetTheme.FitLabel(t);
             _sy += h;
             return t;
         }
@@ -1242,16 +1372,36 @@ namespace DesktopPet
             _sy += 46;
         }
 
+        /// <summary>带下拉按钮的输入行：输入框缩窄，右侧按钮打开选择浮层。</summary>
+        private void InputRowWithButton(string key, string hint, string value,
+            string buttonLabel, Action act)
+        {
+            const float width = 380f;
+            var f = PetTheme.Input(_settingsContent, key, hint, 15);
+            SetRow(f.GetComponent<RectTransform>(), 0, width, 38, _sy);
+            f.text = value ?? string.Empty;
+            _settingInputs[key] = f;
+            ButtonAt(key + "_pick", buttonLabel, width + 10, 480 - width - 10, _sy,
+                PetTheme.InputBg, act);
+            _sy += 46;
+        }
+
         private void TextAreaRow(string key, string hint, string value, float height)
+        {
+            var f = CreateTextArea(_settingsContent, key, hint, 0, _sy, 480, height, _settingsScroll);
+            f.text = value ?? string.Empty;
+            _settingInputs[key] = f;
+            _sy += height + 8;
+        }
+
+        private PetScrollInputField CreateTextArea(RectTransform parent, string key, string hint,
+            float x, float y, float width, float height, ScrollRect outer)
         {
             // 嵌套 ScrollRect 必须挂在 InputField 的祖先上：滚轮事件从 pointerEnter 向上找
             // IScrollHandler，挂子节点会被 InputField 的 IPointerEnterHandler 绕过。
-            var box = PetTheme.Node(_settingsContent, key + "Scroll");
-            SetRow(box, 0, 480, height, _sy);
-            var hit = box.gameObject.AddComponent<Image>();
-            hit.sprite = PetTheme.Rounded;
-            hit.color = new Color(0f, 0f, 0f, 0f);
-            hit.raycastTarget = true;
+            var box = PetTheme.Node(parent, key + "Scroll");
+            SetRow(box, x, width, height, y);
+            PetTheme.ScrollHitArea(box);
             var scroll = box.gameObject.AddComponent<ScrollRect>();
             scroll.horizontal = false;
             scroll.vertical = true;
@@ -1279,7 +1429,7 @@ namespace DesktopPet
             if (hintText != null) hintText.alignment = TextAnchor.UpperLeft;
             PetTheme.Stretch(f.GetComponent<RectTransform>(), Vector2.zero, Vector2.one,
                 Vector2.zero, Vector2.zero);
-            f.Init(scroll, _settingsScroll);
+            f.Init(scroll, outer);
 
             var track = PetTheme.Panel(box, "Scrollbar", PetTheme.PanelHeader, true);
             PetTheme.Place(track.rectTransform, new Vector2(1f, 1f), new Vector2(1f, 1f),
@@ -1292,13 +1442,12 @@ namespace DesktopPet
             bar.targetGraphic = handle;
             bar.direction = Scrollbar.Direction.BottomToTop;
             scroll.verticalScrollbar = bar;
+            // ScrollRect 默认 Permanent 会在 LateUpdate 重新显示空输入框的滚动条。
+            scroll.verticalScrollbarVisibility = ScrollRect.ScrollbarVisibility.AutoHide;
 
             var updater = box.gameObject.AddComponent<PetTextScrollArea>();
-            updater.Init(content, f, scroll, bar, height, _settingsScroll);
-
-            f.text = value ?? string.Empty;
-            _settingInputs[key] = f;
-            _sy += height + 8;
+            updater.Init(content, f, scroll, bar, height, outer);
+            return f;
         }
 
         private void ButtonAt(string name, string label, float x, float w, float y, Color bg, Action act)
@@ -1328,6 +1477,8 @@ namespace DesktopPet
         private void BuildSettingsContent()
         {
             if (_settingsContent == null) return;
+            CloseLlmDropdown();  // 内容重建会销毁输入框，先收起下拉避免选中陈旧引用
+            float offset = _settingsContent.anchoredPosition.y;
             for (int i = _settingsContent.childCount - 1; i >= 0; i--)
             {
                 var child = _settingsContent.GetChild(i);
@@ -1355,28 +1506,9 @@ namespace DesktopPet
             BuildPerformanceRows();
 
             Section("自定义 LLM");
-            ButtonAt("LlmMode", _settingsSeparate ? "模式：分别配置" : "模式：三套共用",
-                0, 220, _sy, PetTheme.InputBg, () =>
-                {
-                    _settingsSeparate = !_settingsSeparate;
-                    BuildSettingsContent();
-                });
-            _sy += 44;
-            if (_settingsSeparate)
-            {
-                string[] groups = { "chat", "emotion", "translate" };
-                string[] names = { "对话", "情绪", "翻译" };
-                for (int i = 0; i < groups.Length; i++)
-                {
-                    var c = ClientConfig(groups[i]);
-                    SLabel(names[i], 15, PetTheme.TextMain, 22);
-                    LlmInputs(groups[i], c);
-                }
-            }
-            else
-            {
-                LlmInputs("s", _serverConfig != null ? _serverConfig.chat : null);
-            }
+            SLabel("三套客户端（对话 / 情绪 / 翻译）始终共用同一份配置；仅支持 OpenAI 兼容端点",
+                13, PetTheme.TextHint, 22);
+            LlmInputs("s", _serverConfig != null ? _serverConfig.chat : null);
             ButtonAt("LlmSave", "保存 LLM 设置", 0, 200, _sy, PetTheme.UserBubble, SaveLlm);
             _sy += 44;
 
@@ -1391,8 +1523,11 @@ namespace DesktopPet
                 string captured = item;
                 var t = PetTheme.Label(_settingsContent, "Item", item, 15, PetTheme.TextMain);
                 SetRow(t.rectTransform, 0, 420, 30, _sy);
+                float height = Mathf.Max(36f, Mathf.Ceil(t.preferredHeight) + 4f);
+                t.rectTransform.sizeDelta = new Vector2(420, height);
+                PetTheme.FitLabel(t);
                 ButtonAt("Del", "×", 430, 46, _sy, PetTheme.InputBg, () => RemoveBlacklist(captured));
-                _sy += 36;
+                _sy += height + 4;
             }
 
             Section("屏幕感知与隐私");
@@ -1422,23 +1557,17 @@ namespace DesktopPet
             _sy += 42;
 
             _settingsContent.sizeDelta = new Vector2(0, Mathf.Max(_sy, 700));
-            _settingsContent.anchoredPosition = Vector2.zero;
-            _settingsHeight = _sy;
-        }
-
-        private LlmClientConfig ClientConfig(string group)
-        {
-            if (_serverConfig == null) return null;
-            if (group == "emotion") return _serverConfig.emotion;
-            if (group == "translate") return _serverConfig.translate;
-            return _serverConfig.chat;
+            _settingsContent.anchoredPosition = new Vector2(0, Mathf.Clamp(offset, 0,
+                Mathf.Max(0, _sy - _settingsScroll.viewport.rect.height)));
         }
 
         private void LlmInputs(string key, LlmClientConfig c)
         {
-            InputRow(key + "_api_url", "API 地址（OpenAI 兼容）", c != null ? c.api_url : "");
+            InputRowWithButton(key + "_api_url", "API 地址（仅 OpenAI 兼容）",
+                c != null ? c.api_url : "", "选择 ▾", OpenLlmEndpointDropdown);
             InputRow(key + "_api_key", "API Key（留空或掩码表示不修改）", c != null ? c.api_key : "");
-            InputRow(key + "_model", "模型名", c != null ? c.model : "");
+            InputRowWithButton(key + "_model", "模型名（可选右侧下拉）",
+                c != null ? c.model : "", "模型 ▾", OpenLlmModelDropdown);
             InputRow(key + "_proxy", "代理（可空）", c != null ? c.proxy : "");
         }
 
@@ -1455,21 +1584,177 @@ namespace DesktopPet
 
         private void SaveLlm()
         {
-            var payload = new LlmPayload();
-            if (_settingsSeparate)
-            {
-                payload.chat = ReadLlm("chat");
-                payload.emotion = ReadLlm("emotion");
-                payload.translate = ReadLlm("translate");
-            }
-            else
-            {
-                payload.shared = ReadLlm("s");
-            }
+            // 三套共用：shared 是唯一入口，服务端也只接受该字段。
+            var payload = new LlmPayload { shared = ReadLlm("s") };
             StartCoroutine(PetSettingsService.PostJson(ApiBase() + "/v1/config/llm",
                 JsonUtility.ToJson(payload),
                 ok => { ShowToast("已保存 LLM 设置"); RefreshSettings(); },
                 err => ShowToast("保存 LLM 设置失败")));
+        }
+
+        // ---------------------------------------------------------------- 自定义 LLM 下拉：端点预设 / 模型列表
+
+        private void BuildLlmDropdown()
+        {
+            _llmDropdown = PetTheme.Node(_settingsPanel, "LlmDropdown");
+            PetTheme.Place(_llmDropdown, new Vector2(0f, 1f), new Vector2(0f, 1f),
+                new Vector2(484, 380), new Vector2(18, -170));
+            var bg = PetTheme.Panel(_llmDropdown, "Bg", PetTheme.PanelBg, true);
+            PetTheme.Stretch(bg.rectTransform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
+
+            _llmDropdownTitle = PetTheme.Label(_llmDropdown, "Title", "选择", 16, PetTheme.TextMain);
+            PetTheme.Place(_llmDropdownTitle.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
+                new Vector2(410, 32), new Vector2(12, -8));
+            PetTheme.FitLabel(_llmDropdownTitle, 12);
+            var close = PetTheme.Button(_llmDropdown, "Close", "×", PetTheme.InputBg,
+                PetTheme.TextMain, 20, CloseLlmDropdown);
+            PetTheme.Place(close.GetComponent<RectTransform>(), new Vector2(1f, 1f), new Vector2(1f, 1f),
+                new Vector2(40, 32), new Vector2(-10, -8));
+
+            _llmDropdownSearch = PetTheme.Input(_llmDropdown, "Search", "输入关键字过滤", 15);
+            PetTheme.Place(_llmDropdownSearch.GetComponent<RectTransform>(),
+                new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(460, 36), new Vector2(12, -48));
+            _llmDropdownSearch.onValueChanged.AddListener(_ => RebuildLlmDropdownRows());
+
+            var scrollGo = PetTheme.Node(_llmDropdown, "List");
+            PetTheme.Place(scrollGo, new Vector2(0f, 1f), new Vector2(0f, 1f),
+                new Vector2(460, 280), new Vector2(12, -92));
+            PetTheme.ScrollHitArea(scrollGo);
+            var scroll = scrollGo.gameObject.AddComponent<ScrollRect>();
+            scroll.horizontal = false;
+            scroll.vertical = true;
+            scroll.movementType = ScrollRect.MovementType.Clamped;
+            scroll.inertia = false;
+            scroll.scrollSensitivity = 60f;
+            var viewport = PetTheme.Node(scrollGo, "Viewport");
+            PetTheme.Stretch(viewport, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
+            viewport.gameObject.AddComponent<RectMask2D>();
+            scroll.viewport = viewport;
+            _llmDropdownContent = PetTheme.Node(viewport, "Content");
+            _llmDropdownContent.anchorMin = new Vector2(0f, 1f);
+            _llmDropdownContent.anchorMax = new Vector2(1f, 1f);
+            _llmDropdownContent.pivot = new Vector2(0f, 1f);
+            _llmDropdownContent.sizeDelta = Vector2.zero;
+            _llmDropdownContent.anchoredPosition = Vector2.zero;
+            scroll.content = _llmDropdownContent;
+            _llmDropdown.gameObject.SetActive(false);
+        }
+
+        private void CloseLlmDropdown()
+        {
+            if (_llmDropdown == null) return;
+            _llmDropdownSerial++;  // 丢弃在途的模型列表请求
+            _llmDropdownLoading = false;
+            _llmDropdown.gameObject.SetActive(false);
+        }
+
+        private void OpenLlmEndpointDropdown()
+        {
+            if (_llmDropdown == null) return;
+            _llmDropdownSerial++;
+            _llmDropdownTarget = "s_api_url";
+            _llmDropdownItems = LlmEndpointPresets;
+            _llmDropdownLoading = false;
+            _llmDropdownTitle.text = "选择 API 地址 · 仅 OpenAI 兼容端点";
+            _llmDropdownSearch.text = "";
+            _llmDropdown.gameObject.SetActive(true);
+            RebuildLlmDropdownRows();
+        }
+
+        private void OpenLlmModelDropdown()
+        {
+            if (_llmDropdown == null) return;
+            _llmDropdownTarget = "s_model";
+            _llmDropdownItems = new string[0];
+            _llmDropdownLoading = true;
+            _llmDropdownTitle.text = "选择模型 · 读取当前地址与 Key 支持的模型";
+            _llmDropdownSearch.text = "";
+            _llmDropdown.gameObject.SetActive(true);
+            RebuildLlmDropdownRows();
+
+            int serial = ++_llmDropdownSerial;
+            string url = ApiBase() + "/v1/config/llm/models?api_url="
+                + Uri.EscapeDataString(Val("s_api_url"))
+                + "&api_key=" + Uri.EscapeDataString(Val("s_api_key"))
+                + "&proxy=" + Uri.EscapeDataString(Val("s_proxy"));
+            StartCoroutine(PetLocalHttp.Get(url, 25, text =>
+            {
+                if (serial != _llmDropdownSerial || !_llmDropdown.gameObject.activeSelf) return;
+                _llmDropdownLoading = false;
+                var view = JsonUtility.FromJson<LlmModelsView>(text);
+                if (view == null) ShowToast("读取模型列表失败，可手动填写模型名");
+                else if (!view.ok) ShowToast(string.IsNullOrEmpty(view.reason)
+                    ? "读取模型列表失败，可手动填写模型名" : view.reason);
+                else _llmDropdownItems = view.models ?? new string[0];
+                RebuildLlmDropdownRows();
+            }, err =>
+            {
+                if (serial != _llmDropdownSerial || !_llmDropdown.gameObject.activeSelf) return;
+                _llmDropdownLoading = false;
+                ShowToast("读取模型列表失败，可手动填写模型名");
+                RebuildLlmDropdownRows();
+            }));
+        }
+
+        private void RebuildLlmDropdownRows()
+        {
+            if (_llmDropdownContent == null) return;
+            for (int i = _llmDropdownContent.childCount - 1; i >= 0; i--)
+            {
+                var child = _llmDropdownContent.GetChild(i);
+                child.gameObject.SetActive(false);
+                Destroy(child.gameObject);
+            }
+            string q = _llmDropdownSearch != null ? _llmDropdownSearch.text.Trim().ToLower() : "";
+            var items = _llmDropdownItems ?? new string[0];
+            const int maxRows = 60;  // 部分端点 /models 返回上百项，避免一次生成过多 UI 行
+            int total = 0;
+            float y = 0;
+            foreach (var raw in items)
+            {
+                if (string.IsNullOrEmpty(raw)) continue;
+                if (q.Length > 0 && raw.ToLower().IndexOf(q, StringComparison.Ordinal) < 0) continue;
+                total++;
+                if (total > maxRows) continue;
+                var captured = raw;
+                int sep = raw.IndexOf('|');
+                string label = sep >= 0 ? raw.Substring(0, sep) + "  ·  " + raw.Substring(sep + 1) : raw;
+                var b = PetTheme.Button(_llmDropdownContent, "Opt", label,
+                    PetTheme.InputBg, PetTheme.TextMain, 14, () => ApplyLlmDropdownItem(captured));
+                var t = b.GetComponentInChildren<Text>();
+                if (t != null) PetTheme.FitLabel(t, 10);
+                PetTheme.Place(b.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
+                    new Vector2(452, 40), new Vector2(0, -y));
+                y += 44;
+            }
+            if (total > maxRows)
+            {
+                var more = PetTheme.Label(_llmDropdownContent, "More",
+                    "共 " + total + " 项，仅显示前 " + maxRows + " 项，输入关键字过滤",
+                    12, PetTheme.TextHint);
+                PetTheme.Place(more.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
+                    new Vector2(452, 30), new Vector2(0, -y));
+                y += 34;
+            }
+            if (y < 1f)
+            {
+                var empty = PetTheme.Label(_llmDropdownContent, "Empty",
+                    _llmDropdownLoading ? "读取中…" : "无匹配项，可手动填写", 14, PetTheme.TextHint);
+                PetTheme.Place(empty.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
+                    new Vector2(452, 36), Vector2.zero);
+                y = 40;
+            }
+            _llmDropdownContent.sizeDelta = new Vector2(0, y);
+        }
+
+        private void ApplyLlmDropdownItem(string item)
+        {
+            string value = item;
+            int sep = item.IndexOf('|');
+            if (_llmDropdownTarget == "s_api_url" && sep >= 0) value = item.Substring(sep + 1);
+            InputField f;
+            if (_settingInputs.TryGetValue(_llmDropdownTarget, out f) && f != null) f.text = value;
+            CloseLlmDropdown();
         }
 
         private void BuildPerformanceRows()
@@ -1492,7 +1777,8 @@ namespace DesktopPet
                     if (raw == null || raw.kind != kind) continue;
                     var captured = raw;
                     var name = PetTheme.Label(_settingsContent, "Name", captured.name, 15, PetTheme.TextMain);
-                    SetRow(name.rectTransform, 0, 250, 24, _sy);
+                    SetRow(name.rectTransform, 0, 250, 36, _sy);
+                    PetTheme.FitLabel(name);
                     ButtonAt("Preview", "▶", 260, 44, _sy, PetTheme.InputBg, () =>
                     {
                         if (OnPreviewPerformance != null) OnPreviewPerformance(captured);
@@ -1501,13 +1787,16 @@ namespace DesktopPet
                     ButtonAt("Switch", captured.enabled ? "已开启" : "已关闭", 312, 94, _sy,
                         captured.enabled ? PetTheme.UserBubble : PetTheme.InputBg,
                         () => TogglePerformance(captured.id, !captured.enabled));
-                    if (captured.custom)
-                        ButtonAt("Remove", "×", 414, 56, _sy, PetTheme.InputBg,
-                            () => RemoveFromSettings(captured.id));
-                    _sy += 28;
+                    // 默认项与资源库项都允许从设置页移除，删除后可在资源库面板重新添加。
+                    ButtonAt("Remove", "×", 414, 56, _sy, PetTheme.InputBg,
+                        () => RemoveFromSettings(captured.id));
+                    _sy += 38;
                     var desc = PetTheme.Label(_settingsContent, "Desc", captured.desc, 13, PetTheme.TextHint);
                     SetRow(desc.rectTransform, 0, 480, 22, _sy);
-                    _sy += 30;
+                    float descHeight = Mathf.Max(22, Mathf.Ceil(desc.preferredHeight) + 2f);
+                    desc.rectTransform.sizeDelta = new Vector2(480, descHeight);
+                    PetTheme.FitLabel(desc, 11);
+                    _sy += descHeight + 8;
                 }
             }
             _sy += 10;
@@ -1561,7 +1850,8 @@ namespace DesktopPet
                 ok =>
                 {
                     var ack = JsonUtility.FromJson<ActionAck>(ok);
-                    ShowToast(ack != null && ack.ok ? "已从设置页移除" : "移除失败");
+                    ShowToast(ack != null && ack.ok ? "已从设置页移除"
+                        : ack != null && !string.IsNullOrEmpty(ack.reason) ? ack.reason : "移除失败");
                     if (ack != null && ack.ok) ApplyPerformanceAck(ack);
                 },
                 err => ShowToast("移除失败")));
@@ -1627,47 +1917,124 @@ namespace DesktopPet
                 err => ShowToast("保存感知参数失败")));
         }
 
+        public int PerceptionRevision { get; private set; }
+        private bool _syncingPerception;
+        private bool _perceptionConfirmed;
+        public bool CanPullProactive => _cfg.PerceptionEnabled && _perceptionConfirmed;
+
         private void TogglePerception(bool on)
         {
-            if (_cfg != null)
+            PerceptionRevision++;
+            _perceptionConfirmed = false;
+            SetPerceptionState(on);
+            SyncPerception();
+        }
+
+        private void SetPerceptionState(bool on)
+        {
+            if (!on) HideBubble();
+            if (_cfg.PerceptionEnabled != on)
             {
                 _cfg.PerceptionEnabled = on;
                 PetConfig.Save(_cfg);
             }
             SetToggleIcon(_menuPerceptionIcon, on);
-            StartCoroutine(PetSettingsService.PostJson(ApiBase() + "/v1/perception",
-                JsonUtility.ToJson(new TogglePayload { enabled = on }),
-                ok => { ShowToast(on ? "屏幕感知已开启" : "屏幕感知已关闭"); RefreshSettings(); },
-                err => ShowToast("切换屏幕感知失败")));
+        }
+
+        public void SyncPerception()
+        {
+            if (!_syncingPerception) StartCoroutine(SyncPerceptionRoutine());
+        }
+
+        // 串行提交快速切换。启动时只要任一端关闭，就保持关闭。
+        private IEnumerator SyncPerceptionRoutine()
+        {
+            _syncingPerception = true;
+            string url = ApiBase() + "/v1/perception";
+            int failures = 0;
+            while (true)
+            {
+                int revision = PerceptionRevision;
+                bool on = _cfg.PerceptionEnabled;
+                bool ok = false;
+                bool write = revision != 0;
+                if (revision == 0)
+                {
+                    PerceptionView status = null;
+                    yield return PetLocalHttp.Get(url + "/status", 3,
+                        body => status = JsonUtility.FromJson<PerceptionView>(body), null);
+                    if (revision != PerceptionRevision) continue;
+                    if (status != null)
+                    {
+                        PetLog.Write($"Perception startup: local={on}, server={status.enabled}");
+                        on &= status.enabled;
+                        SetPerceptionState(on);
+                        ok = on == status.enabled;
+                        write = !ok;
+                    }
+                }
+                if (write)
+                {
+                    yield return PetSettingsService.PostJson(url,
+                        JsonUtility.ToJson(new TogglePayload { enabled = on }),
+                        _ => ok = true, _ => { });
+                    if (revision != PerceptionRevision) continue;
+                }
+                if (ok)
+                {
+                    _perceptionConfirmed = on;
+                    PetLog.Write($"Perception confirmed: enabled={on}, revision={revision}");
+                    if (revision != 0)
+                    {
+                        ShowToast(on ? "屏幕感知已开启" : "屏幕感知已关闭");
+                    }
+                    if (revision != 0 || IsSettingsPanelOpen) RefreshSettings();
+                    break;
+                }
+                if (++failures == 3 && revision != 0)
+                    ShowToast("屏幕感知尚未同步，正在重试");
+                yield return new WaitForSecondsRealtime(failures < 10 ? 1f : 5f);
+            }
+            _syncingPerception = false;
         }
 
         /// <summary>设置页与右键菜单共用的配置回填；切换模型后也调用以刷新当前角色的人设正文。</summary>
         public void RefreshSettings()
         {
+            int serial = ++_settingsRequestSerial;
+            void RefreshPanel()
+            {
+                if (serial == _settingsRequestSerial && IsSettingsPanelOpen) BuildSettingsContent();
+            }
             string url = ApiBase();
             RefreshMemory();
             StartCoroutine(PetSettingsService.Get(url + "/v1/config", text =>
             {
+                if (serial != _settingsRequestSerial) return;
                 _serverConfig = JsonUtility.FromJson<ServerConfigData>(text);
                 _perceptionView = _serverConfig != null ? _serverConfig.perception : null;
                 StartCoroutine(PetSettingsService.Get(url + "/v1/perception/status", statusText =>
                 {
+                    if (serial != _settingsRequestSerial) return;
                     var view = JsonUtility.FromJson<PerceptionView>(statusText);
                     if (view != null) _perceptionView = view;
                     StartCoroutine(PetSettingsService.Get(url + "/v1/config/persona" + CharaQuery(), personaText =>
                     {
+                        if (serial != _settingsRequestSerial) return;
                         _personaView = JsonUtility.FromJson<PersonaView>(personaText);
                         StartCoroutine(PetSettingsService.Get(url + "/v1/config/actions", actionText =>
                         {
+                            if (serial != _settingsRequestSerial) return;
                             _performanceView = JsonUtility.FromJson<PerformanceView>(actionText);
-                            if (IsSettingsPanelOpen) BuildSettingsContent();
-                        }, err => { if (IsSettingsPanelOpen) BuildSettingsContent(); }));
-                    }, err => { if (IsSettingsPanelOpen) BuildSettingsContent(); }));
-                }, err => { if (IsSettingsPanelOpen) BuildSettingsContent(); }));
+                            RefreshPanel();
+                        }, err => RefreshPanel()));
+                    }, err => RefreshPanel()));
+                }, err => RefreshPanel()));
             }, err =>
             {
+                if (serial != _settingsRequestSerial) return;
                 ShowToast("读取服务端配置失败");
-                if (IsSettingsPanelOpen) BuildSettingsContent();
+                RefreshPanel();
             }));
         }
 
@@ -1676,19 +2043,32 @@ namespace DesktopPet
             get { return _settingsPanel != null && _settingsPanel.gameObject.activeSelf; }
         }
 
+        // 查看器左侧只能有一个可见、可交互的页面。切页不销毁聊天草稿和列表锚点。
+        private void SetViewerPanel(RectTransform panel)
+        {
+            if (_viewerPanel == panel) return;
+            if (_viewerPanel == _memoryPanel) _confirmMemoryId = null;
+            if (panel != _settingsPanel) CloseLlmDropdown();
+            if (_viewerPanel != null) _viewerPanel.gameObject.SetActive(false);
+            _viewerPanel = panel;
+            if (panel != null)
+            {
+                CloseChat();
+                panel.gameObject.SetActive(true);
+            }
+            else if (!_petMode) OpenChat();
+        }
+
         public void OpenSettingsPanel()
         {
             if (_petMode || _settingsPanel == null) return;
-            CloseCharaPanel();
-            CloseLibraryPanel();
-            CloseMemoryPanel();
-            _settingsPanel.gameObject.SetActive(true);
+            SetViewerPanel(_settingsPanel);
             RefreshSettings();
         }
 
         public void CloseSettingsPanel()
         {
-            if (_settingsPanel != null) _settingsPanel.gameObject.SetActive(false);
+            if (_viewerPanel == _settingsPanel) SetViewerPanel(null);
         }
 
         // ---------------------------------------------------------------- 全部动作与表情资源库
@@ -1747,7 +2127,7 @@ namespace DesktopPet
             PetTheme.Place(_libraryPageLabel.rectTransform, new Vector2(0f, 0f), new Vector2(0f, 0f),
                 new Vector2(160, 36), new Vector2(336, 16));
             var back = PetTheme.Button(_libraryPanel, "BackSettings", "返回设置", PetTheme.UserBubble,
-                PetTheme.TextMain, 16, () => { CloseLibraryPanel(); OpenSettingsPanel(); });
+                PetTheme.TextMain, 16, OpenSettingsPanel);
             PetTheme.Place(back.GetComponent<RectTransform>(), new Vector2(1f, 1f), new Vector2(1f, 1f),
                 new Vector2(130, 36), new Vector2(-12, -64));
             _libraryPanel.gameObject.SetActive(false);
@@ -1756,16 +2136,13 @@ namespace DesktopPet
         public void OpenLibraryPanel()
         {
             if (_petMode || _libraryPanel == null) return;
-            CloseCharaPanel();
-            CloseSettingsPanel();
-            CloseMemoryPanel();
-            _libraryPanel.gameObject.SetActive(true);
+            SetViewerPanel(_libraryPanel);
             RefreshLibrary();
         }
 
         public void CloseLibraryPanel()
         {
-            if (_libraryPanel != null) _libraryPanel.gameObject.SetActive(false);
+            if (_viewerPanel == _libraryPanel) SetViewerPanel(null);
         }
 
         private void LibraryKindToggle()
@@ -1793,14 +2170,16 @@ namespace DesktopPet
 
         private void RefreshLibrary()
         {
+            int serial = ++_libraryRequestSerial;
             string url = ApiBase() + "/v1/config/actions/library?kind=" + _libraryKind
                 + "&q=" + Uri.EscapeDataString(_libraryQuery) + "&page=" + _libraryPage
                 + "&size=" + LibraryPageSize;
             StartCoroutine(PetSettingsService.Get(url, text =>
             {
+                if (serial != _libraryRequestSerial || _viewerPanel != _libraryPanel) return;
                 _libraryView = JsonUtility.FromJson<PerformanceLibraryView>(text);
                 BuildLibraryRows();
-            }, err => ShowToast("读取资源库失败")));
+            }, err => { if (serial == _libraryRequestSerial && _viewerPanel == _libraryPanel) ShowToast("读取资源库失败"); }));
         }
 
         private void BuildLibraryRows()
@@ -1828,10 +2207,11 @@ namespace DesktopPet
             {
                 var captured = _libraryView.items[i];
                 if (captured == null) continue;
-                float y = i * 58f;
+                float y = i * 66f;
                 var name = PetTheme.Label(_libraryContent, "Name", captured.name, 15, PetTheme.TextMain);
+                PetTheme.FitLabel(name);
                 PetTheme.Place(name.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
-                    new Vector2(320, 24), new Vector2(0, -y));
+                    new Vector2(320, 30), new Vector2(0, -y));
                 var prev = PetTheme.Button(_libraryContent, "Preview", "▶", PetTheme.InputBg,
                     PetTheme.TextMain, 15, () =>
                     {
@@ -1846,8 +2226,9 @@ namespace DesktopPet
                 PetTheme.Place(add.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
                     new Vector2(94, 30), new Vector2(382, -y));
                 var desc = PetTheme.Label(_libraryContent, "Desc", captured.desc, 13, PetTheme.TextHint);
+                PetTheme.FitLabel(desc, 11);
                 PetTheme.Place(desc.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
-                    new Vector2(480, 22), new Vector2(0, -y - 26));
+                    new Vector2(480, 28), new Vector2(0, -y - 32));
             }
         }
 
@@ -1900,45 +2281,58 @@ namespace DesktopPet
             AddMemoryToggle("MemScreen", "从屏幕自动提取", "auto_screen", 136);
             _memoryHint = PetTheme.Label(_memoryPanel, "Hint", "", 12, PetTheme.TextHint);
             PetTheme.Place(_memoryHint.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
-                new Vector2(484, 40), new Vector2(18, -172));
+                new Vector2(484, 58), new Vector2(18, -172));
+            PetTheme.FitLabel(_memoryHint, 11);
 
             // 添加区
-            _memoryInput = PetTheme.Input(_memoryPanel, "MemInput", "输入一条要记住的事", 15);
-            PetTheme.Place(_memoryInput.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
-                new Vector2(484, 38), new Vector2(18, -222));
+            const float editHeight = 140f;
+            const float optionsY = 236f + editHeight + 8f;
+            _memoryInput = CreateTextArea(_memoryPanel, "MemInput", "输入一条要记住的事（最多 160 字）",
+                18, 236, 484, editHeight, null);
+            _memoryLength = PetTheme.Label(_memoryPanel, "Length", "0 / 160", 13, PetTheme.TextHint,
+                TextAnchor.MiddleCenter);
+            SetRow(_memoryLength.rectTransform, 310, 96, 34, optionsY);
+            _memoryInput.onValueChanged.AddListener(value =>
+            {
+                int count = CountCodePoints(value.Trim());
+                _memoryLength.text = count + " / 160";
+                _memoryLength.color = count > 160 ? new Color(1f, 0.55f, 0.5f) : PetTheme.TextHint;
+            });
             var scopeBtn = PetTheme.Button(_memoryPanel, "MemScope", "作用域：当前角色",
                 PetTheme.InputBg, PetTheme.TextMain, 14, ToggleMemoryScope);
             PetTheme.Place(scopeBtn.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
-                new Vector2(160, 34), new Vector2(18, -266));
+                new Vector2(160, 34), new Vector2(18, -optionsY));
             _memoryScopeLabel = scopeBtn.GetComponentInChildren<Text>();
             var ttlBtn = PetTheme.Button(_memoryPanel, "MemTtl", "期限：长期",
                 PetTheme.InputBg, PetTheme.TextMain, 14, ToggleMemoryTtl);
             PetTheme.Place(ttlBtn.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
-                new Vector2(120, 34), new Vector2(184, -266));
+                new Vector2(120, 34), new Vector2(184, -optionsY));
             _memoryTtlLabel = ttlBtn.GetComponentInChildren<Text>();
             var addBtn = _memoryAdd = PetTheme.Button(_memoryPanel, "MemAdd", "添加", PetTheme.UserBubble,
                 PetTheme.TextMain, 15, AddMemory);
             PetTheme.Place(addBtn.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
-                new Vector2(90, 34), new Vector2(412, -266));
+                new Vector2(90, 34), new Vector2(412, -optionsY));
 
             _memoryListScopeBtn = PetTheme.Button(_memoryPanel, "MemListScope", "列表：当前角色及通用",
                 PetTheme.InputBg, PetTheme.TextMain, 14, ToggleMemoryListScope);
             PetTheme.Place(_memoryListScopeBtn.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
-                new Vector2(240, 34), new Vector2(18, -306));
+                new Vector2(240, 34), new Vector2(18, -optionsY - 42));
             var refreshBtn = PetTheme.Button(_memoryPanel, "MemRefresh", "刷新", PetTheme.InputBg,
                 PetTheme.TextMain, 14, () => RefreshMemory());
             PetTheme.Place(refreshBtn.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
-                new Vector2(80, 34), new Vector2(430, -306));
+                new Vector2(80, 34), new Vector2(422, -optionsY - 42));
 
             // 列表视口 + ScrollRect
             var listGo = PetTheme.Node(_memoryPanel, "ListScroll");
             PetTheme.Stretch(listGo, Vector2.zero, Vector2.one,
-                new Vector2(18f, 88f), new Vector2(-18f, -356f));
+                new Vector2(18f, 64f), new Vector2(-18f, -optionsY - 86f));
             PetTheme.ScrollHitArea(listGo);
             _memoryScroll = listGo.gameObject.AddComponent<ScrollRect>();
             _memoryScroll.horizontal = false;
             _memoryScroll.vertical = true;
             _memoryScroll.movementType = ScrollRect.MovementType.Clamped;
+            _memoryScroll.scrollSensitivity = 54f;
+            _memoryScroll.inertia = false;
             var viewport = PetTheme.Node(listGo, "Viewport");
             PetTheme.Stretch(viewport, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
             viewport.gameObject.AddComponent<RectMask2D>();
@@ -1947,10 +2341,12 @@ namespace DesktopPet
             _memoryContent.anchorMin = new Vector2(0f, 1f);
             _memoryContent.anchorMax = new Vector2(1f, 1f);
             _memoryContent.pivot = new Vector2(0f, 1f);
+            _memoryContent.sizeDelta = Vector2.zero;
+            _memoryContent.anchoredPosition = Vector2.zero;
             _memoryScroll.content = _memoryContent;
 
             var back = PetTheme.Button(_memoryPanel, "MemBack", "返回设置", PetTheme.UserBubble,
-                PetTheme.TextMain, 15, () => { CloseMemoryPanel(); _settingsPanel.gameObject.SetActive(true); });
+                PetTheme.TextMain, 15, () => SetViewerPanel(_settingsPanel));
             PetTheme.Place(back.GetComponent<RectTransform>(), new Vector2(0f, 0f), new Vector2(0f, 0f),
                 new Vector2(140, 36), new Vector2(18, 16));
             _memoryPanel.gameObject.SetActive(false);
@@ -1978,39 +2374,40 @@ namespace DesktopPet
                 ShowToast("本地桩模式不支持远程记忆管理");
                 return;
             }
-            CloseLibraryPanel();
-            _settingsScrollBeforeMemory = _settingsScroll != null ? _settingsScroll.verticalNormalizedPosition : 0f;
-            CloseSettingsPanel();
-            _memoryPanel.gameObject.SetActive(true);
+            SetViewerPanel(_memoryPanel);
             BuildMemoryRows();
             RefreshMemory();
         }
 
         public void CloseMemoryPanel()
         {
-            if (!IsMemoryPanelOpen) return;
-            _confirmMemoryId = null;
-            _memoryPanel.gameObject.SetActive(false);
-            if (_settingsScroll != null) _settingsScroll.verticalNormalizedPosition = _settingsScrollBeforeMemory;
+            if (_viewerPanel == _memoryPanel) SetViewerPanel(null);
         }
 
         private void RefreshMemory()
         {
             if (!(_cfg != null && _cfg.EnableRemoteChat)) return;
             int serial = ++_memoryRequestSerial;
+            if (IsMemoryPanelOpen && _memoryView == null) _memoryHint.text = "正在读取记忆…";
+            void ShowMemoryError()
+            {
+                if (serial != _memoryRequestSerial || !IsMemoryPanelOpen) return;
+                if (_memoryView == null) _memoryHint.text = "记忆库暂不可用，请检查服务端连接后点击「刷新」。";
+                else ShowToast("刷新失败，仍显示上次读取的记忆");
+            }
             StartCoroutine(PetSettingsService.Get(ApiBase() + "/v1/memory", text =>
             {
                 if (serial != _memoryRequestSerial) return;
                 var view = JsonUtility.FromJson<MemoryView>(text);
                 if (view == null || !view.ok || view.settings == null)
                 {
-                    if (IsMemoryPanelOpen) ShowToast("记忆库暂不可用");
+                    ShowMemoryError();
                     return;
                 }
                 _memoryView = view;
                 if (_memorySummary != null) _memorySummary.text = "已保存 " + view.count + " / 99 条记忆，保存在本机";
                 if (IsMemoryPanelOpen) BuildMemoryRows();
-            }, err => { if (serial == _memoryRequestSerial && IsMemoryPanelOpen) ShowToast("读取记忆失败"); }));
+            }, err => ShowMemoryError()));
         }
 
         private void ToggleMemorySetting(string field)
@@ -2065,10 +2462,8 @@ namespace DesktopPet
         }
         private bool _memoryAllRolesView;
 
-        private void AddMemory()
+        private static int CountCodePoints(string text)
         {
-            if (_memoryBusy || _memoryView?.settings?.enabled != true) return;
-            string text = _memoryInput != null ? _memoryInput.text.Trim() : "";
             // 以 Unicode 码点计数，避免拆开表情符号。
             int cp = 0;
             for (int i = 0; i < text.Length; i++)
@@ -2076,7 +2471,14 @@ namespace DesktopPet
                 cp++;
                 if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) i++;
             }
-            if (string.IsNullOrEmpty(text) || cp > 160)
+            return cp;
+        }
+
+        private void AddMemory()
+        {
+            if (_memoryBusy || _memoryView?.settings?.enabled != true) return;
+            string text = _memoryInput != null ? _memoryInput.text.Trim() : "";
+            if (string.IsNullOrEmpty(text) || CountCodePoints(text) > 160)
             {
                 ShowToast("内容需为 1–160 字");
                 return;
@@ -2121,6 +2523,7 @@ namespace DesktopPet
         private void BuildMemoryRows()
         {
             if (_memoryContent == null) return;
+            _memoryRows.Clear();
             for (int i = _memoryContent.childCount - 1; i >= 0; i--)
             {
                 var child = _memoryContent.GetChild(i);
@@ -2128,6 +2531,7 @@ namespace DesktopPet
                 Destroy(child.gameObject);
             }
             _memoryAdd.interactable = _memoryView?.settings?.enabled == true;
+            foreach (var toggle in _memoryToggleButtons.Values) toggle.interactable = _memoryView?.settings != null;
             if (_memoryView?.settings == null) return;
             if (_memoryCountLabel != null)
                 _memoryCountLabel.text = _memoryView.count + " / " + (_memoryView.limit > 0 ? _memoryView.limit : 99);
@@ -2167,23 +2571,34 @@ namespace DesktopPet
                 _memoryContent.sizeDelta = new Vector2(0, 60);
                 return;
             }
-            float y = 0f;
             foreach (var it in shown)
             {
                 string captured = it.id;
                 var text = PetTheme.Label(_memoryContent, "Text", it.text, 14, PetTheme.TextMain);
-                SetRow(text.rectTransform, 0, 400, 44, y);
                 text.alignment = TextAnchor.UpperLeft;
-                float textH = Mathf.Max(44f, Mathf.Ceil(text.preferredHeight) + 4f);
-                SetRow(text.rectTransform, 0, 400, textH, y);
                 string meta = FormatMemoryMeta(it);
                 var metaLabel = PetTheme.Label(_memoryContent, "Meta", meta, 12, PetTheme.TextHint);
-                SetRow(metaLabel.rectTransform, 0, 400, 20, y + textH);
                 var del = PetTheme.Button(_memoryContent, "Del", "删除", PetTheme.InputBg,
                     PetTheme.TextMain, 13, () => ConfirmDeleteMemory(captured));
-                PetTheme.Place(del.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f),
-                    new Vector2(56, 30), new Vector2(410, -(y + 8)));
-                y += textH + 30f;
+                _memoryRows.Add((text, metaLabel, (RectTransform)del.transform));
+            }
+            LayoutMemoryRows();
+        }
+
+        private void LayoutMemoryRows()
+        {
+            _memoryScale = _canvas.scaleFactor;
+            float y = 0f;
+            foreach (var row in _memoryRows)
+            {
+                SetRow(row.delete, 420, 60, 32, y + 4);
+                SetRow(row.text.rectTransform, 0, 408, 44, y);
+                float textH = Mathf.Max(40f, Mathf.Ceil(row.text.preferredHeight) + 4f);
+                row.text.rectTransform.sizeDelta = new Vector2(408, textH);
+                SetRow(row.meta.rectTransform, 0, 480, 20, y + textH);
+                float metaH = Mathf.Max(20f, Mathf.Ceil(row.meta.preferredHeight) + 2f);
+                row.meta.rectTransform.sizeDelta = new Vector2(480, metaH);
+                y += textH + metaH + 12f;
             }
             _memoryContent.sizeDelta = new Vector2(0, Mathf.Max(y, 60));
         }
@@ -2224,8 +2639,9 @@ namespace DesktopPet
             PetTheme.Stretch(bg.rectTransform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
 
             _charaHeaderLabel = PetTheme.Label(_charaPanel, "Title", "切换模型", 24, PetTheme.TextMain);
+            PetTheme.FitLabel(_charaHeaderLabel, 16);
             PetTheme.Place(_charaHeaderLabel.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
-                new Vector2(340, 40), new Vector2(18, -12));
+                new Vector2(434, 40), new Vector2(18, -12));
 
             var close = PetTheme.Button(_charaPanel, "Close", "×", PetTheme.InputBg, PetTheme.TextMain, 24,
                 CloseCharaPanel);
@@ -2233,6 +2649,7 @@ namespace DesktopPet
                 new Vector2(44, 40), new Vector2(-12, -12));
 
             _charaCountLabel = PetTheme.Label(_charaPanel, "Count", string.Empty, 14, PetTheme.TextHint);
+            PetTheme.FitLabel(_charaCountLabel);
             PetTheme.Place(_charaCountLabel.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
                 new Vector2(484, 24), new Vector2(18, -54));
 
@@ -2313,16 +2730,13 @@ namespace DesktopPet
         public void OpenCharaPanel()
         {
             if (_petMode || _charaPanel == null) return;
-            CloseSettingsPanel();
-            CloseLibraryPanel();
-            CloseMemoryPanel();
-            _charaPanel.gameObject.SetActive(true);
+            SetViewerPanel(_charaPanel);
             RefreshCharaRows();
         }
 
         public void CloseCharaPanel()
         {
-            if (_charaPanel != null) _charaPanel.gameObject.SetActive(false);
+            if (_viewerPanel == _charaPanel) SetViewerPanel(null);
         }
 
         public void ToggleCharaPanel()
@@ -2364,6 +2778,7 @@ namespace DesktopPet
             for (int i = visible.Count; i < _charaRows.Count; i++) _charaRows[i].go.SetActive(false);
 
             _charaListContent.sizeDelta = new Vector2(0f, visible.Count * 54f + 8f);
+            _charaListContent.anchoredPosition = Vector2.zero;
             if (_charaCountLabel != null)
             {
                 int playable = _catalog.Count(c => c.Kind == PetCharaKind.Playable);
@@ -2385,17 +2800,20 @@ namespace DesktopPet
                 rt.sizeDelta = new Vector2(0f, 48f);
                 rt.anchoredPosition = new Vector2(0f, -_charaRows.Count * 54f);
 
-                // 移除工厂创建的居中标签，改为主标题 / 副标题 / 右侧信息三块。
-                foreach (var t in btn.GetComponentsInChildren<Text>(true)) Destroy(t.gameObject);
-
-                var name = PetTheme.Label(btn.transform, "Name", string.Empty, 17, PetTheme.TextMain);
+                var name = btn.GetComponentInChildren<Text>();
+                name.name = "Name";
+                name.alignment = TextAnchor.MiddleLeft;
+                name.fontSize = 17;
+                PetTheme.FitLabel(name);
                 PetTheme.Place(name.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
-                    new Vector2(280, 26), new Vector2(14, -3));
+                    new Vector2(270, 25), new Vector2(14, -2));
                 var sub = PetTheme.Label(btn.transform, "Sub", string.Empty, 13, PetTheme.TextHint);
+                PetTheme.FitLabel(sub, 11);
                 PetTheme.Place(sub.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
-                    new Vector2(280, 20), new Vector2(14, -27));
+                    new Vector2(270, 20), new Vector2(14, -27));
                 var meta = PetTheme.Label(btn.transform, "Meta", string.Empty, 14, PetTheme.Accent,
                     TextAnchor.MiddleRight);
+                PetTheme.FitLabel(meta);
                 PetTheme.Place(meta.rectTransform, new Vector2(1f, 0.5f), new Vector2(1f, 0.5f),
                     new Vector2(180, 40), new Vector2(-12, 0));
 
@@ -2451,6 +2869,7 @@ namespace DesktopPet
         {
             _toastText.text = message;
             _toastRoot.gameObject.SetActive(true);
+            ApplyLayout();
             yield return new WaitForSeconds(2.2f);
             _toastRoot.gameObject.SetActive(false);
             _toastCo = null;
@@ -2458,14 +2877,28 @@ namespace DesktopPet
 
         // ---------------------------------------------------------------- 模式 / 布局
 
-        /// <summary>查看器按参考分辨率等比放大 UI；桌宠窗口尺寸不随之缩放。</summary>
-        private void ApplyScale()
+        private void LayoutToast(float width, float height)
         {
-            if (_scaler == null) return;
-            if (_petMode) { _scaler.scaleFactor = 1f; return; }
-            float refW = _cfg != null && _cfg.ViewerReferenceWidth > 0 ? _cfg.ViewerReferenceWidth : 1280f;
-            float w = Screen.width > 0 ? Screen.width : refW;
-            _scaler.scaleFactor = Mathf.Max(0.1f, w / refW);
+            float toastW = Mathf.Min(440f, width - 12f);
+            float y = _petMode ? 8f : 96f;
+            PetTheme.Place(_toastRoot, new Vector2(0.5f, 0f), new Vector2(0.5f, 0f),
+                new Vector2(toastW, 54f), new Vector2(0f, y));
+            if (_toastRoot.gameObject.activeSelf)
+                _toastRoot.sizeDelta = new Vector2(toastW,
+                    Mathf.Clamp(Mathf.Ceil(_toastText.preferredHeight) + 18f, 54f, Mathf.Min(130f, height - y - 4f)));
+        }
+
+        /// <summary>查看器按参考分辨率等比放大 UI；桌宠窗口尺寸不随之缩放。</summary>
+        private void ApplyScale(int width, int height)
+        {
+            _lastW = width > 0 ? width : 1280;
+            _lastH = height > 0 ? height : 800;
+            // 同时约束宽高。超宽屏留出的横向空间不再挤压固定高度的子页。
+            float scale = _petMode || _viewerTray ? 1f : Mathf.Min(
+                _lastW / Mathf.Max(1280f, _cfg.ViewerReferenceWidth),
+                _lastH / Mathf.Max(800f, _cfg.ViewerReferenceHeight));
+            _scaler.scaleFactor = Mathf.Max(0.1f, scale);
+            _canvas.scaleFactor = _scaler.scaleFactor;
         }
 
         public void SetFullscreenState(bool fullscreen)
@@ -2476,16 +2909,19 @@ namespace DesktopPet
 
         public void SetMode(bool petMode)
         {
+            if (petMode) CloseChat();
             _petMode = petMode;
+            _viewerTray = false;
             _chatClose.SetActive(petMode);
             _viewerBar.gameObject.SetActive(!petMode);
             if (_costumeBar != null) _costumeBar.gameObject.SetActive(!petMode);
-            if (petMode) { CloseCharaPanel(); CloseSettingsPanel(); CloseLibraryPanel(); CloseMemoryPanel(); }
+            if (petMode) SetViewerPanel(null);
+            HideBubble();
             HideMenu();
-            ApplyScale();
+            ApplyScale(Screen.width, Screen.height);
             ApplyLayout();
 
-            if (petMode) CloseChat(); else OpenChat();
+            if (!petMode && _viewerPanel == null) OpenChat();
         }
 
         /// <summary>
@@ -2498,18 +2934,33 @@ namespace DesktopPet
             _uiOnRight = uiOnRight;
             _layoutW = windowW;
             _layoutH = windowH;
-            _expanded = uiRect.width > 0;
+            // 查看器通过托盘临时借用小窗口时，仅菜单按原生像素显示。
+            bool tray = !_petMode && uiRect.width > 0;
+            if (tray != _viewerTray)
+            {
+                _viewerTray = tray;
+                _viewerBar.gameObject.SetActive(!tray);
+                _costumeBar.gameObject.SetActive(!tray && _costumeButtons.Count > 0);
+                if (_viewerPanel != null) _viewerPanel.gameObject.SetActive(!tray);
+                _chatRoot.gameObject.SetActive(!tray && _chatOpen);
+                ApplyScale(windowW, windowH);
+            }
             ApplyLayout();
         }
 
         private void ApplyLayout()
         {
             if (_chatRoot == null) return;
-            int w = _petMode ? (_layoutW > 0 ? _layoutW : Screen.width)
-                             : (_cfg != null && _cfg.ViewerReferenceWidth > 0 ? _cfg.ViewerReferenceWidth : 1280);
-            int h = _petMode ? (_layoutH > 0 ? _layoutH : Screen.height)
-                             : Mathf.RoundToInt((Screen.height > 0 ? Screen.height : 800) /
-                                 Mathf.Max(0.1f, _scaler != null ? _scaler.scaleFactor : 1f));
+            float w = _petMode ? _layoutW : _lastW / _scaler.scaleFactor;
+            float h = _petMode ? _layoutH : _lastH / _scaler.scaleFactor;
+            LayoutToast(w, h);
+
+            if (_viewerTray)
+            {
+                PetTheme.Place(_menuRoot, Vector2.zero, Vector2.up,
+                    new Vector2(MenuWidth, ViewerMenuHeight), new Vector2(_uiRect.x, _uiRect.yMax));
+                return;
+            }
 
             if (!_petMode)
             {
@@ -2517,11 +2968,13 @@ namespace DesktopPet
                     new Vector2(Mathf.Min(w * 0.45f, 600), h - 60), new Vector2(30, 0));
                 PetTheme.Place(_bubbleRoot, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f),
                     new Vector2(Mathf.Min(w - 80, 520), _bubbleRoot.sizeDelta.y), new Vector2(0, -70));
-                float panelH = Mathf.Clamp(700f, 300f, h - 48f);
+                float panelH = Mathf.Min(800f, h - 48f);
                 if (_settingsPanel != null) _settingsPanel.sizeDelta = new Vector2(520f, panelH);
                 if (_charaPanel != null) _charaPanel.sizeDelta = new Vector2(520f, panelH);
                 if (_memoryPanel != null) _memoryPanel.sizeDelta = new Vector2(520f, panelH);
                 if (_libraryPanel != null) _libraryPanel.sizeDelta = new Vector2(520f, panelH);
+                LayoutCostumes(w);
+                if (ChatVisible) _input.ForceLabelUpdate();
                 return;
             }
 
@@ -2533,6 +2986,7 @@ namespace DesktopPet
             // 对话面板填满 UI 区。
             PetTheme.Place(_chatRoot, Vector2.zero, Vector2.zero,
                 new Vector2(rw, rh), new Vector2(rx, ry));
+            if (ChatVisible) _input.ForceLabelUpdate();
 
             // 主动气泡：宽度跟随 UI 区，高度按文字内容，贴 UI 区顶部。
             float bh = _bubbleRoot.sizeDelta.y > 0 ? _bubbleRoot.sizeDelta.y : 120f;
@@ -2542,7 +2996,7 @@ namespace DesktopPet
             {
                 PetTheme.Place(_bubbleTail,
                     new Vector2(_uiOnRight ? 0.12f : 0.88f, 0f), new Vector2(0.5f, 1f),
-                    new Vector2(32, 22), new Vector2(0, -14));
+                    new Vector2(32, 34), new Vector2(0, 4));
             }
 
             // 右键菜单：220×MenuHeight，贴 UI 区顶部，与角色只隔 PetOverlayGap。

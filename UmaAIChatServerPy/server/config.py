@@ -34,8 +34,9 @@ DEFAULTS: dict[str, Any] = {
         "memory": "",
     },
     "performance": {
+        # selected 不设默认值：缺省表示用 catalog.DEFAULT_SELECTED（默认 12 动作 + 12 表情），
+        # 显式写 [] 表示用户把设置页全部删空，避免删除后默认项又自动复活。
         "disabled": [],
-        "selected": [],
         "emotion_fallback": False,
     },
     "memory": {

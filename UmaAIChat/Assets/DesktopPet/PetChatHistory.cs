@@ -14,6 +14,8 @@ namespace DesktopPet
             public bool fromUser;
             public string text;
             public string tokenLabel;
+            /// <summary>Unix 秒；旧记录缺此字段时为 0，界面不显示时间。</summary>
+            public long time;
             public int version;
         }
 
@@ -52,14 +54,16 @@ namespace DesktopPet
             catch (UnauthorizedAccessException) { return false; }
         }
 
-        public bool Append(bool fromUser, string text, string tokenLabel)
+        /// <summary>time 为 Unix 秒；缺省 0 用于兼容旧调用与损坏行后的补写。</summary>
+        public bool Append(bool fromUser, string text, string tokenLabel, long time = 0)
         {
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(_path));
                 string json = JsonUtility.ToJson(new Entry
                 {
-                    version = 1, fromUser = fromUser, text = text, tokenLabel = tokenLabel ?? ""
+                    version = 1, fromUser = fromUser, text = text,
+                    tokenLabel = tokenLabel ?? "", time = time
                 });
                 using (var file = new FileStream(_path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
                 {
