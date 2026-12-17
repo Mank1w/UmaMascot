@@ -302,4 +302,16 @@ Unity 批处理 RunRegression 通过，见 verification/chat_meta_verify.log。�
 
 ### 12.4 关于 `效果演示/1.cs` 跳过 Unity 开场动画
 
-该脚本是社区流传的 `SkipUnityLogo` 写法：`[RuntimeInitializeOnLoadMethod(BeforeSplashScreen)]` + `SplashScreen.Stop(StopImmediate)`，`#if !UNITY_EDITOR` 只在构建后生效，`[Preserve]` 防裁剪，WebGL 走 `focusChanged`、其它平台在 `Task.Run` 后台线程调用。Unity 2022.3 官方手册明确：只有 Plus / Pro / Enterprise 可完全关闭启动画面与 Unity 标志，Personal 版不能关闭 Show Splash Screen、不能禁用 Unity 标志、叠加不透明度最低 0.5。因此这不是官方支持的跳过方式，效果依赖版本与许可证，且后台线程调用 Unity API 有竞态/崩溃风险。本项目 `ProjectSettings.asset` 已是 `m_ShowUnitySplashScreen: 0`、`m_SplashScreenLogos: []`，仍出现 Made with Unity 属许可证强制加回。本轮未把该脚本加入 `Assets/`，需要时再单独验证。
+该脚本是社区流传的 `SkipUnityLogo` 写法：`[RuntimeInitializeOnLoadMethod(BeforeSplashScreen)]` + `SplashScreen.Stop(StopImmediate)`，`#if !UNITY_EDITOR` 只在构建后生效，`[Preserve]` 防裁剪，WebGL 走 `focusChanged`、其它平台在 `Task.Run` 后台线程调用。Unity 2022.3 官方手册明确：只有 Plus / Pro / Enterprise 可完全关闭启动画面与 Unity 标志，Personal 版不能关闭 Show Splash Screen、不能禁用 Unity 标志、叠加不透明度最低 0.5。因此这不是官方支持的跳过方式，效果依赖版本与许可证，且后台线程调用 Unity API 有竞态/崩溃风险。本项目 `ProjectSettings.asset` 已是 `m_ShowUnitySplashScreen: 0`、`m_SplashScreenLogos: []`；若仍出现 Made with Unity，通常属许可证在构建时强制加回（实测结论见 §12.5）。当轮未把该脚本加入 `Assets/`；后续实测见 §12.5。
+
+### 12.5 第二十八轮：实装 1.cs 的试验与 git 收尾（2026-12-17 晚）
+
+**git 布局**：先把第 25～27 轮累积的 35 个文件提交为基线 `7c49aab`（并把图片搜索临时目录 `searched-images/` 加入 `.gitignore`），再把 `效果演示/1.cs` 原样复制到 `Assets/DesktopPet/SkipUnitySplash.cs`、配唯一 guid 的 `.meta`，单独提交 `342dcf8`。试验改动与基线彻底分离，撤销只需 `git revert 342dcf8` 后重新构建 Win64；密钥、构建产物、文档仍按既有 `.gitignore` 排除。
+
+**构建**：Unity `BuildWin64` 三次均成功、0 个 `error CS`；`Assembly-CSharp.dll` 中可检出 `SkipUnitySplash`（3 处），`#if !UNITY_EDITOR` 不妨碍 player 编译。构建日志有 `Licensing::Module Error: Access token is unavailable; failed to update`（许可令牌离线刷新失败，不影响构建）。
+
+**对照与实验**：用 `ctypes` 枚举启动期可见窗口（10s、0.1s 间隔）+ 连续屏幕截图。基线版与实验版都只出现两个小 `UnityWndClass` 窗口（`121x171` / `107x133`，标题 `UmaViewer`），出现时间略有抖动，均无大尺寸 Unity splash 窗口；截图也未见黑白 logo 画面。结合 `m_ShowUnitySplashScreen: 0` 与 `m_ShowUnitySplashLogo: 0`，结论是**当前许可/设置下发布版本来就不显示 Made with Unity，因此没有可跳过的对象**。透明分层窗口用 GDI 截图抓不到内容，故以窗口枚举为主证据。
+
+**脚本是否真的执行**：临时在 `AsyncSkip` 里写标记文件（未提交），重新构建并启动，0.8s 时得到 `before, thread=5` 与 `stop ok`——`BeforeSplashScreen` 回调被触发、`Task.Run` 后台线程调用 `SplashScreen.Stop(StopImmediate)` 正常返回且无异常；`pet_runtime.log` 的 Boot → Start → Tray → Window → Server → Character loaded 全链路正常。探针随后移除、脚本恢复为 `342dcf8` 内容并重建，最终程序集不含探针字符串，工作区干净。
+
+**结论**：脚本可运行、无副作用，但当前构建无法证明「跳过」的视觉效果；保留 `342dcf8` 作为保险（若日后许可或构建设置让 splash 回来，它有机会提前停止），也可随时 revert。日志见 `verification/skip_splash_{unity,probe,final}_build.log`，窗口快照在临时目录 `splash_{baseline,skip}_windows.txt`。
