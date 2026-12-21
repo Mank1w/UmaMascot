@@ -66,7 +66,7 @@ def _usage(usage: dict | None) -> tuple[int, int, int]:
 
 
 class LLMManager:
-    def __init__(self, store: ConfigStore, catalog: PerformanceCatalog, prompts: PromptBuilder):
+    def __init__(self, store: ConfigStore, catalog: PerformanceCatalog, prompts: PromptBuilder, *, clients=None):
         self.store = store
         self.catalog = catalog
         self.prompts = prompts
@@ -77,10 +77,16 @@ class LLMManager:
         self.session_tokens = 0  # 本次进程累计（含主对话、情绪、翻译、提取）
         self.extraction_tokens = 0
         self.lock = threading.RLock()
-        self.queue: queue.Queue[Task] = queue.Queue()
+        self.queue: queue.Queue[Task | None] = queue.Queue()
         self.request_timeout = 60.0
         self.worker = threading.Thread(target=self._run, name="llm-worker", daemon=True)
-        self.rebuild_clients()
+        if clients is None:
+            self.rebuild_clients()
+        else:
+            self.clients = clients
+
+    def stop(self) -> None:
+        self.queue.put(None)
 
     def start(self) -> None:
         if not self.worker.is_alive():
@@ -166,6 +172,8 @@ class LLMManager:
     def _run(self) -> None:
         while True:
             task = self.queue.get()
+            if task is None:
+                return
             try:
                 result = self._handle(task)
             except ContextError as e:

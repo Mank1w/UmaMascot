@@ -182,6 +182,13 @@ namespace DesktopPet
                 Mathf.Round(Mathf.Clamp(position.y, 0, desktop.y - Size.y)));
         }
 
+        public void React(ChatReply reply)
+        {
+            if (Loading || !Model || !Present) return;
+            Stop();
+            _motion.Play(reply);
+        }
+
         public void Greet(bool clap)
         {
             Stop();

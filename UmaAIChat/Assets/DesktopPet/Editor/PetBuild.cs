@@ -28,7 +28,13 @@ namespace DesktopPet.Editor
             Build("Builds/Win64/DualPet/UmaDualPet.exe", true);
         }
 
-        private static void Build(string relative, bool dual)
+        [MenuItem("DesktopPet/Build Agents P1")]
+        public static void BuildAgents()
+        {
+            Build("Builds/Win64/AgentPet/UmaAgentPet.exe", true, true);
+        }
+
+        private static void Build(string relative, bool dual, bool agents = false)
         {
             var root = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
             var output = Path.Combine(root, relative);
@@ -39,7 +45,8 @@ namespace DesktopPet.Editor
                 scenes = EditorBuildSettingsScene.GetActiveSceneList(EditorBuildSettings.scenes),
                 locationPathName = output,
                 target = BuildTarget.StandaloneWindows64,
-                extraScriptingDefines = dual ? new[] { "PET_DUAL_P0" } : Array.Empty<string>(),
+                extraScriptingDefines = agents ? new[] { "PET_DUAL_P0", "PET_AGENTS" } :
+                    dual ? new[] { "PET_DUAL_P0" } : Array.Empty<string>(),
                 options = BuildOptions.None
             };
 
@@ -53,7 +60,8 @@ namespace DesktopPet.Editor
             // 运行时从 exe 同目录读取这两份配置，构建后需随产物分发。
             var exeDir = Path.GetDirectoryName(output);
             CopyIfExists(Path.Combine(root, "Config.json"), Path.Combine(exeDir, "Config.json"));
-            CopyIfExists(Path.Combine(root, "pet_config.json"), Path.Combine(exeDir, "pet_config.json"));
+            if (!agents || !File.Exists(Path.Combine(exeDir, "pet_config.json")))
+                CopyIfExists(Path.Combine(root, "pet_config.json"), Path.Combine(exeDir, "pet_config.json"));
 
             Debug.Log("[DesktopPet] 构建完成: " + output);
         }

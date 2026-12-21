@@ -23,6 +23,8 @@ namespace DesktopPet
     {
         public bool StartInPetMode = true;
         public int CharaId = 1001;
+        // P1 第二档案。0 自动选择另一位，也允许与 CharaId 相同。
+        public int AgentSecondCharaId = 0;
         public string CharacterName = "特别周";
 
         public int PetWindowWidth = 160;

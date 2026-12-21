@@ -131,6 +131,8 @@ def _valid_id(mid: Any) -> bool:
 
 
 class MemoryStore:
+    per_scope_limit = False
+
     def __init__(self, path: Path, legacy_memory: str = "", config: Any = None):
         """path 为数据库文件；legacy_memory 为启动快照中的旧文本；config 用于导入成功后原子清理旧字段。"""
         self.path = Path(path)
@@ -418,7 +420,11 @@ class MemoryStore:
                                 (slot_row["id"],)).fetchone())}
                 return {"ok": True, "result": "skipped"}
 
-        count = int(conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"])
+        query = "SELECT COUNT(*) FROM memories"
+        if self.per_scope_limit:
+            count = conn.execute(query + " WHERE scope=?", (scope,)).fetchone()[0]
+        else:
+            count = conn.execute(query).fetchone()[0]
         if count >= LIMIT:
             if manual:
                 return {"ok": False, "code": "MEMORY_FULL"}
@@ -445,7 +451,7 @@ class MemoryStore:
             return row
         return None
 
-    def delete(self, mid: str) -> bool:
+    def delete(self, mid: str, *, scope: str | None = None) -> bool:
         """事务中真正删除一行；重复删除返回 False。"""
         if not self.available:
             raise sqlite3.OperationalError("memory store unavailable")
@@ -454,6 +460,9 @@ class MemoryStore:
         conn = self._connect()
         try:
             with conn:
+                if scope is not None:
+                    return conn.execute("DELETE FROM memories WHERE id = ? AND scope = ?",
+                                        (mid, scope)).rowcount > 0
                 return conn.execute("DELETE FROM memories WHERE id = ?", (mid,)).rowcount > 0
         finally:
             conn.close()

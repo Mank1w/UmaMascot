@@ -83,9 +83,18 @@ namespace DesktopPet
             }
         }
 
+        internal static void PostOnExit(string url, string json)
+        {
+            try { Request("POST", url, json, "application/json", 1); }
+            catch (Exception) { /* 退出时服务可能已关闭。 */ }
+        }
+
         private static string Request(string method, string url, string body, string contentType, int timeoutSec)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);
+            // 两条长请求等待回复时，仍须允许移出角色和管理记忆。
+            if (req.RequestUri.AbsolutePath.StartsWith("/v1/agents/", StringComparison.Ordinal))
+                req.ServicePoint.ConnectionLimit = 8;
             req.Method = method;
             req.Timeout = Math.Max(1, timeoutSec) * 1000;
             req.ReadWriteTimeout = 5000;

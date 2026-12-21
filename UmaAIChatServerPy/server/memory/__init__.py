@@ -1,7 +1,7 @@
 """MemoryService：组合短期上下文、长期存储、检索与定时提取（§7–8）。
 
 对调用方提供 prepare / commit / reset / offer_screen / offer_chat / invalidate / start / stop。
-全局只有一份当前角色与短期状态；状态锁保护角色、epoch、revision、样本入队与提交判断。
+每个服务实例持有自己的角色与短期状态；状态锁保护角色、epoch、revision、样本入队与提交判断。
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ GLOBAL_SCOPE = "*"
 
 class MemoryService:
     def __init__(self, store: ConfigStore, prompts, llm, personas,
-                 db_path=None, clock=None):
+                 db_path=None, clock=None, *, db=None):
         self.store = store
         self.prompts = prompts
         self.llm = llm
@@ -38,7 +38,7 @@ class MemoryService:
         self.pending = None
         legacy = self.store.persona().get("memory", "")
         path = db_path or default_db_path()
-        self.db = MemoryStore(path, legacy_memory=legacy, config=self.store)
+        self.db = db if db is not None else MemoryStore(path, legacy_memory=legacy, config=self.store)
         self.extractor = MemoryExtractor(self, self.db, self.store, llm)
 
     # ------------------------------------------------------------ 角色与版本

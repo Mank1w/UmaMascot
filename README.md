@@ -64,6 +64,14 @@ UmaMasCot renders 3D Uma Musume models (loaded from your local game data) as an 
 
 > **Directory names:** the project is named **UmaMasCot** (outer folder, previously `UmaAIChat`). Cross-directory tooling resolves paths relative to itself, so only the inner folder names (`UmaAIChat`, `UmaAIChatServerPy`) must stay unchanged — the outer folder can be renamed freely.
 
+### Two private conversations (P1 preview)
+
+Run `DesktopPet / Build Agents P1` in Unity and `python scripts/build_server.py --agents` from `UmaAIChatServerPy`. Both output to `UmaAIChat/Builds/Win64/AgentPet/`. Configure the chat provider in that folder's `server/server.toml` and launch `UmaAgentPet.exe`. The app starts its own loopback service on port 32680. Use `CharaId` and `AgentSecondCharaId` in `pet_config.json` to choose the two characters. Both can use the same ID.
+
+Click a character or the A/B tabs to switch chats. Each slot and character pair has a persistent profile, history, persona and 99 private memories. The shared collection has its own 99 slots. Sharing requires confirmation. Optional automatic chat extraction writes only to the originating profile. Removing a character cancels the session and retains the profile. Restoring it starts a fresh context. P1 leaves screen capture and proactive dialogue off.
+
+The first profile for each character imports that character's legacy memories once. Original files stay intact. History and profile IDs live under `%LOCALAPPDATA%\UmaAIChat\agents`, with the packaged service storing personas and memories in `%LOCALAPPDATA%\UmaAIChat\agents-v1-memory.sqlite3`. Files are local plaintext. After building both components, run `python scripts/probe_agents.py` from `UmaAIChatServerPy` for a Windows smoke test with isolated storage and a local mock model.
+
 ### Repository layout
 
 | Path | Purpose |

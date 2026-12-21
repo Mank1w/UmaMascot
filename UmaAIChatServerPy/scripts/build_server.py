@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE = ROOT.parent
-DIST = WORKSPACE / "UmaAIChat" / "Builds" / "Win64" / "DesktopPet"
+DIST = WORKSPACE / "UmaAIChat" / "Builds" / "Win64" / ("AgentPet" if "--agents" in sys.argv else "DesktopPet")
 ENTRY = ROOT / "entry.py"
 BUILD = ROOT / "build"
 

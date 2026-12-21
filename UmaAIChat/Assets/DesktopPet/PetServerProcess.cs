@@ -16,14 +16,14 @@ namespace DesktopPet
         private static Process _process;
         private static string _base = "";
 
-        public static void Ensure(MonoBehaviour host, PetConfigData cfg)
+        public static void Ensure(MonoBehaviour host, PetConfigData cfg, bool agents = false)
         {
             if (Application.isEditor || host == null || cfg == null) return;
             _base = PetSettingsService.ServiceBase(cfg.ChatEndpoint);
-            host.StartCoroutine(EnsureRoutine(cfg));
+            host.StartCoroutine(EnsureRoutine(cfg, agents));
         }
 
-        private static IEnumerator EnsureRoutine(PetConfigData cfg)
+        private static IEnumerator EnsureRoutine(PetConfigData cfg, bool agents)
         {
             bool healthy = false;
             yield return Health(h => healthy = h);
@@ -32,7 +32,7 @@ namespace DesktopPet
                 PetLog.Write("Server: reuse existing instance at " + _base);
                 yield break;
             }
-            if (!Launch(cfg)) yield break;
+            if (!Launch(cfg, agents)) yield break;
             for (int i = 0; i < 30; i++)
             {
                 yield return new WaitForSeconds(0.35f);
@@ -56,7 +56,7 @@ namespace DesktopPet
             if (done != null) done(ok);
         }
 
-        private static bool Launch(PetConfigData cfg)
+        private static bool Launch(PetConfigData cfg, bool agents)
         {
             try
             {
@@ -94,7 +94,7 @@ namespace DesktopPet
                 var psi = new ProcessStartInfo
                 {
                     FileName = exe,
-                    Arguments = args,
+                    Arguments = agents ? args + " --agents --port 32680" : args,
                     WorkingDirectory = workDir,
                     UseShellExecute = false,
                     CreateNoWindow = true
@@ -116,6 +116,7 @@ namespace DesktopPet
             if (Application.isEditor || _process == null) return;
             try
             {
+                if (_process.HasExited) return;
                 var req = (HttpWebRequest)WebRequest.Create(_base + "/v1/shutdown");
                 req.Method = "POST";
                 req.Timeout = 1500;

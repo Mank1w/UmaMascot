@@ -8,7 +8,7 @@ using UnityEngine.UI;
 
 namespace DesktopPet
 {
-    // 仅由 P0 构建入口启动。不启动 Python，不改用户的配置、聊天或记忆。
+    // 两个独立构建共用桌面宿主。只有 P1 创建会话服务。
     internal sealed partial class PetDualPrototype : MonoBehaviour
     {
         private readonly PetDualRegion _region = new PetDualRegion();
@@ -21,6 +21,12 @@ namespace DesktopPet
         private Rect _work, _menuRect;
         private PetDualActor _held, _selected, _viewer;
         private Vector2 _press, _origin;
+        private PetAgentDesktop _agents;
+#if PET_AGENTS
+        private const string Edition = "P1";
+#else
+        private const string Edition = "P0";
+#endif
         private bool _ready, _hidden, _dragged, _probe;
         private float _deadline, _interactiveUntil;
 
@@ -29,7 +35,7 @@ namespace DesktopPet
             _probe = Environment.GetCommandLineArgs().Contains("-dualProbe");
             bool interactiveTest = Environment.GetCommandLineArgs().Contains("-dualInteractiveProbe");
             _deadline = Time.realtimeSinceStartup + 100;
-            PetLog.Write("Dual P0 starting, probe=" + _probe);
+            PetLog.Write("Dual " + Edition + " starting, probe=" + _probe);
             Application.runInBackground = true;
             Application.targetFrameRate = 60;
             Cursor.SetCursor(null, Vector2.zero, CursorMode.Auto);
@@ -66,7 +72,7 @@ namespace DesktopPet
             if (!_region.Apply()) { Fail("initial region"); yield break; }
             _window.windowSize = _work.size;
             _window.windowPosition = _work.position;
-            PetTrayIcon.Init("双桌宠 P0 · 右键菜单");
+            PetTrayIcon.Init("双桌宠 " + Edition + " · 右键菜单");
             PetWindowStyle.SetShowInTaskbar(interactiveTest || !PetTrayIcon.IsRunning);
 
             while (UmaViewerMain.Instance == null || UmaViewerMain.Instance.Characters.Count == 0 ||
@@ -84,6 +90,16 @@ namespace DesktopPet
             var first = _probe ? catalog.First(c => c.MiniCostumes.Count > 1 && c.Costumes.Count > 0) :
                 catalog.FirstOrDefault(c => c.Id == cfg.CharaId) ?? catalog.First();
             var second = catalog.First(c => c.Id != first.Id && c.HasMini);
+#if PET_AGENTS
+            if (Environment.GetCommandLineArgs().Contains("-agentProbe"))
+            {
+                first = catalog.First(c => c.Id == 1001 && c.HasMini);
+                second = first;
+                cfg.WanderEnabled = false;
+            }
+            else if (!_probe && cfg.AgentSecondCharaId > 0)
+                second = catalog.FirstOrDefault(c => c.Id == cfg.AgentSecondCharaId && c.HasMini) ?? second;
+#endif
             for (int i = 0; i < 2; i++)
             {
                 var actor = _actors[i] = new PetDualActor(i == 0 ? first : second, i, cfg, _canvas);
@@ -104,6 +120,13 @@ namespace DesktopPet
             PetTheme.Place((RectTransform)back.transform, Vector2.right * 0.5f, Vector2.right * 0.5f,
                 new Vector2(188, 36), new Vector2(0, 9));
             _selected = _actors[0];
+#if PET_AGENTS
+            if (!_probe)
+            {
+                _agents = new PetAgentDesktop(this, cfg, _canvas, _actors);
+                if (_agents.Testing) StartCoroutine(_agents.Probe());
+            }
+#endif
             _ready = true;
             if (interactiveTest) _interactiveUntil = Time.realtimeSinceStartup + 120;
             PetLog.Write("Dual ready: screen=" + Screen.width + "x" + Screen.height + " work=" + _work +
@@ -166,6 +189,7 @@ namespace DesktopPet
         {
             if (type == EventType.MouseDown)
             {
+                if (_agents != null && _agents.Hit(point)) return;
                 if (button > 1 || (_menu && _menuRect.Contains(point))) return;
                 CloseMenu();
                 var actor = Hit(point);
@@ -190,7 +214,8 @@ namespace DesktopPet
                 if (!_dragged && !actor.Loading)
                 {
                     actor.Greet(actor == _actors[1]);
-                    _stub.Send(this, "", reply => Bubble(actor, reply.Message));
+                    if (_agents != null) _agents.Open(actor);
+                    else _stub.Send(this, "", reply => Bubble(actor, reply.Message));
                 }
             }
         }
@@ -214,7 +239,7 @@ namespace DesktopPet
             {
                 var actor = _actors[i];
                 if (!actor.Visible) continue;
-                actor.Tick(_work.size, _viewer != null || actor == _held || (_menu && actor == _selected) || Time.time < _until[i]);
+                actor.Tick(_work.size, (_agents != null && _agents.Focused(actor)) || _viewer != null || actor == _held || (_menu && actor == _selected) || Time.time < _until[i]);
                 Rect area = actor.Area;
                 if (_viewer != null)
                 {
@@ -227,7 +252,10 @@ namespace DesktopPet
                 area.position = new Vector2(Mathf.Round(area.x), Mathf.Round(area.y));
                 actor.Place(area);
                 _region.Add(area, (int)_work.height);
-                bool show = Time.time < _until[i];
+                int unread = _agents != null ? _agents.Unread(actor) : 0;
+                bool show = Time.time < _until[i] || unread > 0;
+                if (unread > 0)
+                    _bubbles[i].GetComponentInChildren<Text>(true).text = actor.Info.DisplayName + "  ·  " + unread + " 条未读";
                 _bubbles[i].gameObject.SetActive(show);
                 if (show)
                 {
@@ -237,6 +265,7 @@ namespace DesktopPet
                     _region.Add(bubble, (int)_work.height);
                 }
             }
+            _agents?.Layout(_region, _work.size);
             if (_menu) _region.Add(_menuRect, (int)_work.height);
             if (!_region.Apply()) Fail("window region");
         }
@@ -259,6 +288,7 @@ namespace DesktopPet
         private void Menu(PetDualActor actor)
         {
             CloseMenu();
+            _agents?.Close();
             _selected = actor;
             actor.Stop();
             var other = _actors[actor == _actors[0] ? 1 : 0];
@@ -271,11 +301,12 @@ namespace DesktopPet
                 PetTheme.Place((RectTransform)button.transform, Vector2.up, Vector2.up,
                     new Vector2(190, 33), new Vector2(7, -39 - 36 * row++));
             }
-            var title = PetTheme.Label(_menu, "Name", actor.Info.DisplayName + "   /   P0", 16, PetTheme.Accent);
+            var title = PetTheme.Label(_menu, "Name", actor.Info.DisplayName + "   /   " + Edition, 16, PetTheme.Accent);
             PetTheme.Place(title.rectTransform, Vector2.up, Vector2.up, new Vector2(180, 34), new Vector2(15, -3));
             if (_viewer != null) Add("返回双桌宠", () => View(null));
             else
             {
+                if (_agents != null) Add("打开私聊", () => _agents.Open(actor));
                 Add("查看器预览", () => View(actor));
                 Add(actor.Wander ? "关闭散步" : "开启散步", () => actor.Wander = !actor.Wander);
                 Add("立即走一段", () => actor.Walk(_work.size, false));
@@ -306,6 +337,7 @@ namespace DesktopPet
 
         private void View(PetDualActor target)
         {
+            _agents?.Close();
             _viewer = target;
             _preview.gameObject.SetActive(target != null);
             for (int i = 0; i < 2; i++)
@@ -324,11 +356,13 @@ namespace DesktopPet
             _selected = _actors[1 - i];
             _until[i] = 0;
             _bubbles[i].gameObject.SetActive(false);
+            _agents?.Remove(actor);
             actor.SetPresent(false);
         }
 
         private void Locate(PetDualActor actor)
         {
+            if (!actor.Present) _agents?.Restore(actor);
             actor.SetPresent(true);
             _selected = actor;
             actor.Image.rectTransform.SetAsLastSibling();
@@ -351,6 +385,7 @@ namespace DesktopPet
 
         private void OnApplicationQuit()
         {
+            _agents?.Shutdown();
             PetTrayIcon.Shutdown();
             foreach (var actor in _actors) actor?.Dispose();
         }

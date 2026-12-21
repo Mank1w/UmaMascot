@@ -24,6 +24,8 @@ namespace DesktopPet
     /// </summary>
     public class PetUI : MonoBehaviour
     {
+        internal Func<bool> CanSubmit;
+        internal void HideChatClose() => _chatClose.SetActive(false);
         public event Action<string> OnSubmit;
         public event Action OnRequestViewer;
         public event Action OnRequestPet;
@@ -873,7 +875,7 @@ namespace DesktopPet
             if (_input == null || !ChatVisible || IsMenuOpen) return;
             var text = _input.text;
             if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(text.Trim())) return;
-            if (_waitingReply) return;  // 等待回复时保留输入，重复点击 / 回车不清草稿。
+            if (_waitingReply || (CanSubmit != null && !CanSubmit())) return;  // 等待回复时保留输入，重复点击 / 回车不清草稿。
             string trimmed = text.Trim();
             _input.text = string.Empty;
             BeginWait();

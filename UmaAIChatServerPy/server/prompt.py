@@ -28,15 +28,18 @@ class PromptBuilder:
         self.catalog = catalog
         self.library = library or PersonaLibrary()
 
+    def persona(self) -> dict:
+        return self.store.persona()
+
     def default_text(self, chara_name: str = "") -> str:
         return self.library.default_text(chara_name)
 
     def persona_text(self, chara_name: str = "") -> str:
-        custom = self.library.character_text(self.store.persona().get("text", ""))
+        custom = self.library.character_text(self.persona().get("text", ""))
         return custom or self.default_text(chara_name)
 
     def settings(self, chara_name: str = "") -> dict[str, str]:
-        p = self.store.persona()
+        p = self.persona()
         name = (p.get("name") or "").strip() or (chara_name or "").strip() or "赛马娘"
         title = (p.get("user_title") or "").strip()
         return {"name": name, "user_title": title, "display_title": title or "训练员",

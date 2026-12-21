@@ -64,6 +64,18 @@ UmaMasCot 将《赛马娘 Pretty Derby》的 3D 模型（从你本地的游戏�
 
 > **目录名：** 项目名为 **UmaMasCot**（最外层文件夹，此前为 `UmaAIChat`）。跨目录的脚本与工具都基于自身位置解析相对路径，因此最外层文件夹可自由改名，真正需要保持不变的只有内层目录名（`UmaAIChat`、`UmaAIChatServerPy`）。
 
+### 双角色私聊与记忆隔离（P1 独立构建）
+
+1. 在 Unity 中执行 `DesktopPet / Build Agents P1`，或调用 `DesktopPet.Editor.PetBuild.BuildAgents`。在 `UmaAIChatServerPy` 下执行 `python scripts/build_server.py --agents`。两者都输出到 `UmaAIChat/Builds/Win64/AgentPet/`，单宠和 P0 沿用原来的入口。
+2. 在该目录的 `server/server.toml` 中配置 `[chat]` 的 `api_url`、`model` 和 `api_key`，再运行 `UmaAgentPet.exe`。程序会自动启动本机服务。也可在服务端源码目录手动运行 `python entry.py --agents`，默认使用 `127.0.0.1:32680`。P1 不启动屏幕感知、主动搭话或角色间对话。
+3. 在 `pet_config.json` 中用 `CharaId` 和 `AgentSecondCharaId` 选择两位角色。第二项缺省或为 0 时自动选择另一位有 Q 版模型的角色。两项可填同一角色 ID。档案按位置 A/B 和角色 ID 保存，换回原组合可找回原档案。
+4. 单击角色打开私聊，点击顶部 A/B 可随时切换。两边可同时等待回复，草稿、未读和历史独立。右键移出，再从另一位的菜单恢复，会保留聊天记录、长期记忆和人设。恢复或重启后使用新的短期上下文。保存人设或清空短期上下文也只影响当前档案。
+5. “记忆”页默认写入当前档案。共享需要再次确认，其他档案也可查看或删除共享项。每个档案的私有记忆和整个共享区各有 99 条额度。可在服务端 `[memory]` 中设置 `auto_chat = true` 并重启，启用由模型筛选私聊内容的自动提取。自动提取只写入来源档案，默认关闭。
+
+档案标识及聊天记录保存在 `%LOCALAPPDATA%\UmaAIChat\agents\`。P1 记忆与人设保存在同级的 `agents-v1-memory.sqlite3`，源码服务对应 `agents-v1-memory-dev.sqlite3`。首次注册时只读旧库，每个角色的旧记忆只分给该角色的第一个档案，旧共享项只导入一次。未标记角色的旧聊天记录保留在单宠版。P1 配置文件中的自定义人设仅用于首个主档案。隔离用于防止会话串写，文件仍由当前 Windows 用户以明文保存。
+
+在 `UmaAIChatServerPy` 下执行 `python -m unittest discover -s tests -t .`。两端打包完成且本机游戏资源可用后，执行 `python scripts/probe_agents.py` 验证同角色双档案、逆序回复、草稿、未读、私有记忆、人设和移出恢复。自检使用临时数据、端口 32681 和本地模拟模型。
+
 ### 仓库结构
 
 | 路径 | 用途 |
