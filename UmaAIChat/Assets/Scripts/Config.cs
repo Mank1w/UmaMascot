@@ -221,7 +221,9 @@ public class Config
                 {
                     GlobalDBKey = HexToByteArray(GlobalDBKeyText);
                 }
+#if !UNITY_STANDALONE_WIN && !UNITY_EDITOR_WIN
                 File.WriteAllText(configPath, JsonUtility.ToJson(this, true));
+#endif
             }
             catch (Exception ex)
             {
@@ -239,9 +241,44 @@ public class Config
         _instance = this;
     }
 
+    // 已加载索引使用 MainPath 拼接资源路径。运行中选的新目录仅在下次启动时生效。
+    private string pendingMainPath;
+    public string SavedMainPath => pendingMainPath ?? MainPath;
+
+    public void SaveMainPath(string root)
+    {
+        WriteMainPath(configPath, root);
+        pendingMainPath = string.Equals(root, MainPath, StringComparison.OrdinalIgnoreCase) ? null : root;
+    }
+
+    // 仅替换 MainPath，保留用户配置中的扩展项。写入失败时保留原文件。
+    public static void WriteMainPath(string file, string root)
+    {
+        var config = JsonConvert.DeserializeObject<Newtonsoft.Json.Linq.JObject>(File.ReadAllText(file),
+            new JsonSerializerSettings { DateParseHandling = DateParseHandling.None });
+        config["MainPath"] = root;
+        string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, config.ToString(Formatting.Indented));
+            File.Replace(temp, file, null);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
     public void UpdateConfig(bool requireRestart)
     {
-        File.WriteAllText(configPath, JsonUtility.ToJson(this, true));
+        string json = JsonUtility.ToJson(this, true);
+        if (pendingMainPath != null)
+        {
+            var next = Newtonsoft.Json.Linq.JObject.Parse(json);
+            next["MainPath"] = pendingMainPath;
+            json = next.ToString(Formatting.Indented);
+        }
+        File.WriteAllText(configPath, json);
         if (requireRestart)
         {
             UmaViewerUI.Instance?.ShowMessage("The configuration has changed. Please restart the application.", UIMessageType.Default);

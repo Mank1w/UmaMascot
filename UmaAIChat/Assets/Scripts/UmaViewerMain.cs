@@ -51,9 +51,54 @@ public class UmaViewerMain : MonoBehaviour
         _instance = this;
         // 初始化统一错误管理器的主线程上下文
         UmaErrorManager.InitializeOnMainThread();
-        new Config();
+        var config = new Config();
         ApplyFrameRateLimit();
 
+#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+        if (config.WorkMode == WorkMode.Default)
+        {
+            WaitingForGamePath = true;
+            foreach (string root in GameResourcePath.Candidates(config.MainPath, config.Region))
+                if (TryStartWithGamePath(root)) break;
+            return;
+        }
+#endif
+        BuildResourceIndex();
+    }
+
+    public bool WaitingForGamePath { get; private set; }
+    public bool GamePathSaveFailed { get; private set; }
+    public bool GameDatabaseFailed { get; private set; }
+
+    public bool TryStartWithGamePath(string root)
+    {
+        if (!WaitingForGamePath) return false;
+        var config = Config.Instance;
+        string original = config.MainPath;
+        config.MainPath = root;
+        if (!UmaDatabaseController.TryOpenGameResources())
+        {
+            config.MainPath = original;
+            GameDatabaseFailed = true;
+            return false;
+        }
+
+        BuildResourceIndex();
+        WaitingForGamePath = false;
+        if (!string.Equals(root, original, StringComparison.OrdinalIgnoreCase))
+        {
+            try { config.SaveMainPath(root); }
+            catch (Exception ex)
+            {
+                GamePathSaveFailed = true;
+                Debug.LogWarning("Cannot save MainPath: " + ex.Message);
+            }
+        }
+        return true;
+    }
+
+    private void BuildResourceIndex()
+    {
         AbList = UmaDatabaseController.Instance.MetaEntries;
         if (AbList == null) return;
         var chara_3d = AbList.Where(ab => ab.Value.Type == UmaFileType._3d_cutt).Select(ab => ab.Value).ToList();
@@ -98,6 +143,7 @@ public class UmaViewerMain : MonoBehaviour
 
     private IEnumerator Start()
     {
+        while (WaitingForGamePath) yield return null;
         if (AbList == null) yield break;
         int loadingStep = 0;
         int loadingStepsTotal = 10;

@@ -39,6 +39,8 @@ namespace DesktopPet
         public event Action<bool> OnToggleAutoStart;
         /// <summary>右键菜单「最小化」：隐藏窗口到系统托盘。</summary>
         public event Action OnRequestMinimize;
+        public event Action<int> OnPetScaleChanged;
+        public event Action OnMenuClosed;
 
         private enum CharaFilter { All, Playable, Satellite }
 
@@ -75,6 +77,11 @@ namespace DesktopPet
         private readonly List<MessageRow> _rows = new List<MessageRow>();
 
         private RectTransform _menuRoot;
+        private Button _sizeRow;
+        private RectTransform _sizePanel;
+        private Slider _sizeSlider;
+        private Text _sizeValue;
+        private Text _sizeArrow;
         private Text _menuPrimaryLabel;
         private Image _menuWanderIcon;
         private Image _menuPerceptionIcon;
@@ -247,7 +254,9 @@ namespace DesktopPet
         public bool HasOverlay { get { return CurrentOverlay != PetOverlayKind.None; } }
         public bool IsPointerOnMenu(Vector2 screenPos)
         {
-            return IsMenuOpen && RectTransformUtility.RectangleContainsScreenPoint(_menuRoot, screenPos, null);
+            return IsMenuOpen && (RectTransformUtility.RectangleContainsScreenPoint(_menuRoot, screenPos, null) ||
+                (_sizePanel.gameObject.activeSelf &&
+                 RectTransformUtility.RectangleContainsScreenPoint(_sizePanel, screenPos, null)));
         }
 
         public void Build(PetConfigData cfg, PetChatHistory history = null)
@@ -932,12 +941,14 @@ namespace DesktopPet
         // ---------------------------------------------------------------- 右键菜单
 
         // 菜单排版：文字统一左对齐（x=58），开关图标位于 x=20~46；
-        // 七行菜单项 + 一条分隔线合计 384px，配置中的 MenuOverlayHeight 只可更大。
+        // 桌宠菜单另为外侧的大小滑块预留空间，展开时无需再次改变窗口尺寸。
         public const float MenuWidth = 220f;
-        public const float MenuContentHeight = 384f;
+        private const float SizePanelWidth = 108f;
+        public const float PetMenuWidth = MenuWidth + SizePanelWidth + 4f;
+        public const float MenuContentHeight = 436f;
         private const float MenuItemHeight = 48f;
         private const float MenuRowStep = 52f;
-        public const float ViewerMenuHeight = MenuContentHeight - 2f * MenuRowStep;
+        public const float ViewerMenuHeight = MenuContentHeight - 3f * MenuRowStep;
         private const float MenuTop = 6f;
 
         /// <summary>第 i 行菜单项的顶部 y（相对菜单顶端，向下为负）。</summary>
@@ -1048,6 +1059,65 @@ namespace DesktopPet
                 : (on ? "开机启动已开启" : "开机启动已关闭"));
         }
 
+        private void BuildSizeMenu(Transform parent)
+        {
+            _sizeRow = MenuButton(parent, "PetSize", "桌宠大小", MenuRowY(4), false,
+                () => _sizePanel.gameObject.SetActive(!_sizePanel.gameObject.activeSelf));
+            _sizeArrow = PetTheme.Label(_sizeRow.transform, "Arrow", ">", 20, PetTheme.MenuText, TextAnchor.MiddleCenter);
+            PetTheme.Place(_sizeArrow.rectTransform, new Vector2(1, 0.5f),
+                Vector2.one * 0.5f, new Vector2(26, 36), new Vector2(-22, 0));
+
+            _sizePanel = PetTheme.Panel(_menuRoot, "SizePanel", PetTheme.MenuBorder, true).rectTransform;
+            var inner = PetTheme.Panel(_sizePanel, "Inner", PetTheme.MenuBg, true).rectTransform;
+            PetTheme.Stretch(inner, Vector2.zero, Vector2.one, Vector2.one, -Vector2.one);
+            var area = PetTheme.Node(inner, "Scale");
+            PetTheme.Place(area, Vector2.up, Vector2.up, new Vector2(44, 148), new Vector2(4, -15));
+            PetTheme.ScrollHitArea(area);
+            var track = PetTheme.Panel(area, "Track", PetTheme.MenuSeparator);
+            track.sprite = null;
+            PetTheme.Stretch(track.rectTransform, new Vector2(0.5f, 0), new Vector2(0.5f, 1),
+                new Vector2(-3, 0), new Vector2(3, 0));
+            var fill = PetTheme.Panel(track.transform, "Fill", PetTheme.MenuBorder);
+            fill.sprite = null;
+            PetTheme.Stretch(fill.rectTransform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
+            var handle = PetTheme.Panel(area, "Handle", PetTheme.MenuText, true);
+            handle.sprite = PetTheme.RoundedSmall;
+            PetTheme.Stretch(handle.rectTransform, Vector2.zero, Vector2.right,
+                new Vector2(10, -10), new Vector2(-10, 10));
+
+            _sizeSlider = area.gameObject.AddComponent<Slider>();
+            _sizeSlider.direction = Slider.Direction.BottomToTop;
+            _sizeSlider.minValue = PetConfigData.MinPetScale;
+            _sizeSlider.maxValue = PetConfigData.MaxPetScale;
+            _sizeSlider.wholeNumbers = true;
+            _sizeSlider.targetGraphic = handle;
+            _sizeSlider.fillRect = fill.rectTransform;
+            _sizeSlider.handleRect = handle.rectTransform;
+            _sizeSlider.navigation = new Navigation { mode = Navigation.Mode.None };
+
+            Text PercentLabel(string name, int percent, float y, int fontSize)
+            {
+                var label = PetTheme.Label(inner, name, percent + "%", fontSize, PetTheme.MenuText, TextAnchor.MiddleCenter);
+                PetTheme.Place(label.rectTransform, Vector2.up, new Vector2(0, 0.5f),
+                    new Vector2(58, 28), new Vector2(44, y));
+                return label;
+            }
+            PercentLabel("Max", PetConfigData.MaxPetScale, -18, 15);
+            _sizeValue = PercentLabel("Current", 100, -89, 19);
+            _sizeValue.fontStyle = FontStyle.Bold;
+            PercentLabel("Min", PetConfigData.MinPetScale, -160, 15);
+            var reset = PetTheme.Button(inner, "Reset", "恢复默认", new Color(0.86f, 0.97f, 0.95f),
+                PetTheme.MenuText, 16, () => _sizeSlider.value = 100);
+            PetTheme.Place(reset.GetComponent<RectTransform>(), new Vector2(0.5f, 0), new Vector2(0.5f, 0),
+                new Vector2(94, 30), new Vector2(0, 6));
+            _sizeSlider.onValueChanged.AddListener(value =>
+            {
+                _sizeValue.text = (int)value + "%";
+                OnPetScaleChanged?.Invoke((int)value);
+            });
+            _sizePanel.gameObject.SetActive(false);
+        }
+
         private void BuildMenu()
         {
             _menuRoot = PetTheme.Node(_root, "ContextMenu");
@@ -1097,7 +1167,8 @@ namespace DesktopPet
             });
             _menuPerceptionIcon = MenuIcon(perception);
 
-            var autoStart = MenuButton(inner.transform, "AutoStart", "开机启动", MenuRowY(4), true, () =>
+            BuildSizeMenu(inner.transform);
+            var autoStart = MenuButton(inner.transform, "AutoStart", "开机启动", MenuRowY(5), true, () =>
             {
                 HideMenu(true);
                 ToggleAutoStart(!PetAutoStart.IsEnabled());
@@ -1105,16 +1176,16 @@ namespace DesktopPet
             _menuAutoStartIcon = MenuIcon(autoStart);
             _menuAutoStartRow = autoStart.gameObject;
 
-            var minimize = MenuButton(inner.transform, "Minimize", "最小化", MenuRowY(5), false, () =>
+            var minimize = MenuButton(inner.transform, "Minimize", "最小化", MenuRowY(6), false, () =>
             {
                 HideMenu();
                 if (OnRequestMinimize != null) OnRequestMinimize();
             });
             _menuMinimizeRow = minimize.gameObject;
 
-            MenuSeparator(inner.transform, MenuRowY(6));
+            MenuSeparator(inner.transform, MenuRowY(7));
 
-            _menuQuit = MenuButton(inner.transform, "Quit", "关闭", MenuRowY(6) - 8f, false, () =>
+            _menuQuit = MenuButton(inner.transform, "Quit", "关闭", MenuRowY(7) - 8f, false, () =>
             {
                 HideMenu();
                 if (OnRequestQuit != null) OnRequestQuit();
@@ -1133,10 +1204,13 @@ namespace DesktopPet
             if (petMode && _chatOpen) CloseChat();
             _menuRoot.SetAsLastSibling();
             if (_menuPrimaryLabel != null) _menuPrimaryLabel.text = petMode ? "查看器" : "桌宠";
-            // 开机启动 / 最小化是桌宠模式的菜单项；查看器里不显示。
+            _sizeRow.gameObject.SetActive(petMode);
+            _sizePanel.gameObject.SetActive(false);
+            _sizeSlider.SetValueWithoutNotify(_cfg.PetScalePercent);
+            _sizeValue.text = (int)_sizeSlider.value + "%";
             if (_menuAutoStartRow != null) _menuAutoStartRow.SetActive(petMode);
             if (_menuMinimizeRow != null) _menuMinimizeRow.SetActive(petMode);
-            float sepY = MenuRowY(petMode ? 6 : 4);
+            float sepY = MenuRowY(petMode ? 7 : 4);
             _menuSeparator.anchoredPosition = new Vector2(14, sepY);
             _menuQuit.anchoredPosition = new Vector2(2, sepY - 8f);
             RefreshMenuToggles();
@@ -1152,7 +1226,11 @@ namespace DesktopPet
         /// </summary>
         public void HideMenu(bool restoreChat = false)
         {
-            if (_menuRoot != null) _menuRoot.gameObject.SetActive(false);
+            if (IsMenuOpen)
+            {
+                _menuRoot.gameObject.SetActive(false);
+                OnMenuClosed?.Invoke();
+            }
             bool pending = _restoreChatAfterMenu;
             _restoreChatAfterMenu = false;
             if (restoreChat && pending && _petMode) OpenChat();
@@ -1302,7 +1380,15 @@ namespace DesktopPet
             PetTheme.Stretch(bg.rectTransform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
             var title = PetTheme.Label(_settingsPanel, "Title", "设置", 24, PetTheme.TextMain);
             PetTheme.Place(title.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f),
-                new Vector2(340, 40), new Vector2(18, -12));
+                new Vector2(240, 40), new Vector2(18, -12));
+            var path = PetTheme.Button(_settingsPanel, "GamePath", "游戏资源路径", PetTheme.PanelHeader,
+                PetTheme.TextMain, 16, () =>
+                {
+                    CloseLlmDropdown();
+                    PetGamePathPanel.Show(_settingsPanel);
+                });
+            PetTheme.Place(path.GetComponent<RectTransform>(), Vector2.one, Vector2.one,
+                new Vector2(146, 40), new Vector2(-68, -12));
             var close = PetTheme.Button(_settingsPanel, "Close", "×", PetTheme.InputBg, PetTheme.TextMain, 24,
                 CloseSettingsPanel);
             PetTheme.Place(close.GetComponent<RectTransform>(), new Vector2(1f, 1f), new Vector2(1f, 1f),
@@ -2999,10 +3085,14 @@ namespace DesktopPet
                     new Vector2(32, 34), new Vector2(0, 4));
             }
 
-            // 右键菜单：220×MenuHeight，贴 UI 区顶部，与角色只隔 PetOverlayGap。
+            // 主菜单贴角色，大小面板向远离角色的一侧展开。
+            float menuX = _uiOnRight ? rx : rx + rw - MenuWidth;
+            _sizeArrow.text = _uiOnRight ? ">" : "<";
+            PetTheme.Place(_sizePanel, Vector2.up, Vector2.up, new Vector2(SizePanelWidth, 216),
+                new Vector2(_uiOnRight ? MenuWidth + 4 : -SizePanelWidth - 4, MenuRowY(4)));
             PetTheme.Place(_menuRoot, Vector2.zero, new Vector2(0f, 1f),
                 new Vector2(MenuWidth, MenuHeight(_cfg)),
-                new Vector2(rx, ry + rh));
+                new Vector2(menuX, ry + rh));
         }
     }
 }

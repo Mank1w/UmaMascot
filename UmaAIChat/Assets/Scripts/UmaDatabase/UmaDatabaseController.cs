@@ -23,6 +23,19 @@ public class UmaDatabaseController
             return instance;
         }
     }
+    // 仅在启动阶段使用。丢弃加载失败的单例，避免下一个候选目录复用失败的连接。
+    internal static bool TryOpenGameResources()
+    {
+        var db = Instance;
+        if (db.CharaData != null && db.CharaData.Count > 0 && db.MetaEntries != null &&
+            db.MetaEntries.TryGetValue("shader", out var shader) && shader.Url?.Length >= 2 &&
+            (Config.Instance.DownloadMissingResources || File.Exists(shader.Path))) return true;
+
+        instance = null;
+        if (db.MetaEntries != null) db.CloseAllConnection();
+        return false;
+    }
+
     /// <summary> 3d/chara/body/ </summary>
     public static string BodyPath = "3d/chara/body/";
     /// <summary> 3d/chara/mini/body/ </summary>
@@ -90,8 +103,12 @@ public class UmaDatabaseController
             else
             {
                 if (!File.Exists($@"{Config.Instance.MainPath}/meta")) throw new Exception();
-                metaDb = new SqliteConnection($@"Data Source={Config.Instance.MainPath}/meta;");
-                masterDb = new SqliteConnection($@"Data Source={Config.Instance.MainPath}/master/master.mdb;");
+                // 候选目录可能已迁移或正在被客户端更新，禁止创建或写回游戏数据库。
+                var connection = new SqliteConnectionStringBuilder { ReadOnly = true, FailIfMissing = true };
+                connection.DataSource = Path.Combine(Config.Instance.MainPath, "meta");
+                metaDb = new SqliteConnection(connection.ConnectionString);
+                connection.DataSource = Path.Combine(Config.Instance.MainPath, "master", "master.mdb");
+                masterDb = new SqliteConnection(connection.ConnectionString);
             }
 
             try
@@ -137,6 +154,7 @@ public class UmaDatabaseController
         }
         catch (Exception ex)
         {
+            MetaEntries = null;
             Debug.LogError("Database initialization failed: " + ex);
             CloseAllConnection();
 #if UNITY_ANDROID || UNITY_IOS || UNITY_IPHONE
@@ -160,7 +178,7 @@ public class UmaDatabaseController
                 msg += "\nPlease make sure the game client is installed and follow the instructions on GitHub.";
             }
 #endif
-            UmaViewerUI.Instance.ShowMessage(msg, UIMessageType.Error);
+            UmaViewerUI.Instance?.ShowMessage(msg, UIMessageType.Error);
         }
     }
 
@@ -334,7 +352,8 @@ public class UmaDatabaseController
 
         try
         {
-            db = Sqlite3MC.Open(dbPath);
+            const int sqliteOpenReadOnly = 0x00000001;
+            db = Sqlite3MC.Open(dbPath, sqliteOpenReadOnly);
 
             if (cipherIndex >= 0)
             {

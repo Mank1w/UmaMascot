@@ -50,6 +50,25 @@ namespace DesktopPet
             if (UnityEngine.Object.FindObjectOfType<PetRuntime>() != null) return;
             var go = new GameObject("[DesktopPet]");
             UnityEngine.Object.DontDestroyOnLoad(go);
+            if (EventSystem.current == null)
+            {
+                var esGo = new GameObject("[DesktopPet]EventSystem");
+                esGo.transform.SetParent(go.transform, false);
+                esGo.AddComponent<EventSystem>();
+                esGo.AddComponent<StandaloneInputModule>();
+            }
+            var main = UmaViewerMain.Instance;
+            if (main != null && main.WaitingForGamePath)
+            {
+                PetLog.Write("Game resources unavailable, waiting for folder selection");
+                PetGamePathPanel.ShowStartup(go.transform, main, () => StartRuntime(go));
+                return;
+            }
+            StartRuntime(go);
+        }
+
+        private static void StartRuntime(GameObject go)
+        {
 #if PET_DUAL_P0
             go.AddComponent<PetDualPrototype>();
 #else
@@ -60,7 +79,7 @@ namespace DesktopPet
 
     /// <summary>
     /// 双模式主控制器：窗口、相机、模型加载、输入分发、对话转发。
-    /// 现有 UmaViewer 源码与 Version2 场景均保持原样，只在运行时叠加一层。
+    /// 桌宠界面在运行时叠加，不改动 Version2 场景。
     /// </summary>
     public class PetRuntime : MonoBehaviour
     {
@@ -97,6 +116,10 @@ namespace DesktopPet
         private float _expandedW;
         private float _expandedH;
         private Vector2 _petCenter;
+        private Vector2 _menuWindowOrigin;
+        private Vector2 _scaleAnchor;
+        private Rect _scaleWorkArea;
+        private bool _scaleDirty;
         private bool _overlayProjection;
         private Vector2 _collapsedPos;
         private bool _collapsedPosValid;
@@ -177,11 +200,11 @@ namespace DesktopPet
             _currentCostumeId = !string.IsNullOrEmpty(savedCostume)
                 ? savedCostume
                 : (string.IsNullOrEmpty(_cfg.CurrentCostumeId) ? "00" : _cfg.CurrentCostumeId);
-            _expandedW = _cfg.PetWindowWidth;
-            _expandedH = _cfg.PetWindowHeight;
+            _expandedW = _cfg.PetSize.x;
+            _expandedH = _cfg.PetSize.y;
             PetLog.Write("Start: mode=" + _mode + ", charaId=" + _cfg.CharaId +
                          ", transparent=" + _cfg.TransparentMode +
-                         ", petSize=" + _cfg.PetWindowWidth + "x" + _cfg.PetWindowHeight +
+                         ", petSize=" + (int)_cfg.PetSize.x + "x" + (int)_cfg.PetSize.y +
                          ", editor=" + Application.isEditor);
             AppDomain.CurrentDomain.UnhandledException += (s, e) =>
                 PetLog.Write("UNHANDLED: " +
@@ -211,13 +234,15 @@ namespace DesktopPet
             ApplyCharacterLayout();
             _ui.SetMode(_mode == PetMode.Pet);
             _ui.SetOverlayRect(new Rect(0, 0, 0, 0), UiOnRight,
-                _cfg.PetWindowWidth, _cfg.PetWindowHeight);
+                (int)_cfg.PetSize.x, (int)_cfg.PetSize.y);
             if (_mode == PetMode.Pet) { StartBubbleLoop(); StartWanderLoop(); }
 
             StartCoroutine(LoadCharacterRoutine(_mode == PetMode.Pet));
             StartCoroutine(DiagnoseTransparency());
             _ui.SetFullscreenState(_cfg.ViewerFullscreen);
             ApplyViewerFullscreenAtStart();
+            if (UmaViewerMain.Instance != null && UmaViewerMain.Instance.GamePathSaveFailed)
+                _ui.ShowToast("游戏路径仅本次有效，请检查 Config.json 写入权限");
         }
 
         // ---------------------------------------------------------------- 初始化
@@ -253,14 +278,6 @@ namespace DesktopPet
 
         private void SetupUI()
         {
-            if (EventSystem.current == null)
-            {
-                var esGo = new GameObject("[DesktopPet]EventSystem");
-                esGo.transform.SetParent(transform, false);
-                esGo.AddComponent<EventSystem>();
-                esGo.AddComponent<StandaloneInputModule>();
-            }
-
             var uiGo = new GameObject("[DesktopPet]UI");
             uiGo.transform.SetParent(transform, false);
             _ui = uiGo.AddComponent<PetUI>();
@@ -275,6 +292,8 @@ namespace DesktopPet
             _ui.OnPreviewPerformance += item => { if (_performance != null) _performance.Preview(item); };
             _ui.OnToggleFullscreen += ToggleFullscreen;
             _ui.OnToggleWander += SetWanderEnabled;
+            _ui.OnPetScaleChanged += PreviewPetScale;
+            _ui.OnMenuClosed += SavePetScale;
             _ui.OnToggleAutoStart += on => { _cfg.AutoStartEnabled = on; PetConfig.Save(_cfg); };
             _ui.OnRequestMinimize += MinimizeToTray;
         }
@@ -477,6 +496,39 @@ namespace DesktopPet
             if (pet) ForceTransparentBackground();
         }
 
+        private static Rect ScaledPetRect(Vector2 center, Vector2 size, Rect work)
+        {
+            Vector2 origin = center - size * 0.5f;
+            origin.x = Mathf.Clamp(Mathf.Round(origin.x), work.xMin, Mathf.Max(work.xMin, work.xMax - size.x));
+            origin.y = Mathf.Clamp(Mathf.Round(origin.y), work.yMin, Mathf.Max(work.yMin, work.yMax - size.y));
+            return new Rect(origin, size);
+        }
+
+        private void PreviewPetScale(int percent)
+        {
+            if (_mode != PetMode.Pet || !_collapsedPosValid || percent == _cfg.PetScalePercent) return;
+            if (!_scaleDirty)
+            {
+                _scaleAnchor = _collapsedPos + _cfg.PetSize * 0.5f;
+                _scaleWorkArea = PetWindowStyle.WorkArea(_scaleAnchor);
+                _scaleDirty = true;
+            }
+            _cfg.PetScalePercent = percent;
+            var pet = ScaledPetRect(_scaleAnchor, _cfg.PetSize, _scaleWorkArea);
+            _collapsedPos = pet.position;
+            if (_trayMenuActive || !_expanded) return;
+            // 滑动期间仅更新投影，原生窗口与菜单保持静止。
+            _petCenter = pet.center - _menuWindowOrigin;
+            ApplyCharacterLayout();
+        }
+
+        private void SavePetScale()
+        {
+            if (!_scaleDirty) return;
+            _scaleDirty = false;
+            SaveWindowPosition();
+        }
+
         /// <summary>
         /// 按覆盖层类型扩展窗口。窗口 = 角色区 + 间距 + 该覆盖层尺寸 + 留白；
         /// 同时补偿窗口位置使角色在屏幕上的绝对位置不变，并依据屏幕剩余空间自动左右换向。
@@ -484,8 +536,8 @@ namespace DesktopPet
         private void ApplyOverlay(PetOverlayKind kind)
         {
             _overlayKind = kind;
-            float W0 = Mathf.Max(1, _cfg.PetWindowWidth);
-            float H0 = Mathf.Max(1, _cfg.PetWindowHeight);
+            float W0 = _cfg.PetSize.x;
+            float H0 = _cfg.PetSize.y;
 
             if (kind == PetOverlayKind.None)
             {
@@ -506,7 +558,7 @@ namespace DesktopPet
             switch (kind)
             {
                 case PetOverlayKind.Menu:
-                    uiW = Mathf.Max(PetUI.MenuWidth, _cfg.MenuOverlayWidth); uiH = PetUI.MenuHeight(_cfg); break;
+                    uiW = Mathf.Max(PetUI.PetMenuWidth, _cfg.MenuOverlayWidth); uiH = PetUI.MenuHeight(_cfg); break;
                 case PetOverlayKind.Bubble:
                     uiW = Mathf.Max(240, _cfg.BubbleOverlayWidth); uiH = Mathf.Max(150, _cfg.BubbleOverlayHeight); break;
                 default:
@@ -522,14 +574,23 @@ namespace DesktopPet
 
             var pet = new Rect(_collapsedPos, new Vector2(W0, H0));
             var area = PetWindowStyle.WorkArea(pet.center);
-            var layout = PetOverlayLayout.Calculate(pet, area, new Vector2(uiW, uiH), UiOnRight,
+            // 菜单一次性预留最大预览范围，贴边时为向屏幕内放大留足空间。
+            var bounds = pet;
+            if (kind == PetOverlayKind.Menu)
+            {
+                var largest = ScaledPetRect(pet.center, _cfg.PetSizeAt(PetConfigData.MaxPetScale), area);
+                bounds.min = Vector2.Min(pet.min, largest.min);
+                bounds.max = Vector2.Max(pet.max, largest.max);
+            }
+            var layout = PetOverlayLayout.Calculate(bounds, area, new Vector2(uiW, uiH), UiOnRight,
                 Mathf.Max(0, _cfg.PetOverlayGap),
                 new Vector2(Mathf.Max(0, _cfg.PetOverlayMarginX), Mathf.Max(0, _cfg.PetOverlayMarginY)),
-                kind == PetOverlayKind.Menu ? PetUI.MenuWidth : 240f);
+                kind == PetOverlayKind.Menu ? PetUI.PetMenuWidth : 240f);
             _expanded = true;
             _expandedW = layout.Window.width;
             _expandedH = layout.Window.height;
-            _petCenter = layout.PetCenter;
+            _petCenter = pet.center - layout.Window.position;
+            if (kind == PetOverlayKind.Menu) _menuWindowOrigin = layout.Window.position;
 
             if (_uwc != null && _windowApplied)
                 SetPetWindowMasked(layout.Window.size, layout.Window.position);
@@ -753,7 +814,7 @@ namespace DesktopPet
 #endif
             PetLog.Write("Viewer fullscreen=" + fullscreen);
             var uiSize = _mode == PetMode.Pet
-                ? new Vector2(_cfg.PetWindowWidth, _cfg.PetWindowHeight)
+                ? _cfg.PetSize
                 : ViewerWindowedSize();
             _ui.SetOverlayRect(new Rect(0, 0, 0, 0), UiOnRight,
                 (int)uiSize.x, (int)uiSize.y);
@@ -825,7 +886,7 @@ namespace DesktopPet
             if (pet && _expanded)
             {
                 cam.projectionMatrix = PetOverlayLayout.Projection(_cfg.CameraFov, cam.nearClipPlane,
-                    cam.farClipPlane, Mathf.Max(1, _cfg.PetWindowHeight), _petCenter, CurrentSize());
+                    cam.farClipPlane, _cfg.PetSize.y, _petCenter, CurrentSize());
                 _overlayProjection = true;
             }
             else if (_overlayProjection)
@@ -1088,8 +1149,8 @@ namespace DesktopPet
             _mode = mode;
             _expanded = false;
             _overlayKind = PetOverlayKind.None;
-            _expandedW = _cfg.PetWindowWidth;
-            _expandedH = _cfg.PetWindowHeight;
+            _expandedW = _cfg.PetSize.x;
+            _expandedH = _cfg.PetSize.y;
             PetLog.Write("SwitchMode: " + mode);
             bool pet = mode == PetMode.Pet;
             ApplyWindowForMode(pet);
@@ -1101,8 +1162,8 @@ namespace DesktopPet
             if (_interaction != null) _interaction.ResetRotation();
             RefreshCostumeBar();
             _ui.SetOverlayRect(new Rect(0, 0, 0, 0), UiOnRight,
-                pet ? _cfg.PetWindowWidth : (int)ViewerWindowedSize().x,
-                pet ? _cfg.PetWindowHeight : (int)ViewerWindowedSize().y);
+                pet ? (int)_cfg.PetSize.x : (int)ViewerWindowedSize().x,
+                pet ? (int)_cfg.PetSize.y : (int)ViewerWindowedSize().y);
             if (pet) { StartBubbleLoop(); StartWanderLoop(); }
             else { StopBubbleLoop(); StopWanderLoop(); }
             StartCoroutine(LoadCharacterRoutine(pet));
@@ -1196,8 +1257,8 @@ namespace DesktopPet
                 if (_ui != null) _ui.Suspended = false;
                 _expanded = false;
                 _overlayKind = PetOverlayKind.None;
-                _expandedW = _cfg.PetWindowWidth;
-                _expandedH = _cfg.PetWindowHeight;
+                _expandedW = _cfg.PetSize.x;
+                _expandedH = _cfg.PetSize.y;
                 if (_uwc != null && _windowApplied)
                 {
                     _uwc.windowSize = CurrentSize();
@@ -1257,8 +1318,8 @@ namespace DesktopPet
             _dragging = false;
             _suppressClick = false;
 
-            // 菜单窗口：菜单本身 220×MenuHeight 贴窗口顶部，四周留 PetOverlayMargin。
-            float menuW = PetUI.MenuWidth;
+            // 托盘靠屏幕右侧，桌宠大小面板向左展开。
+            float menuW = _mode == PetMode.Pet ? PetUI.PetMenuWidth : PetUI.MenuWidth;
             float menuH = _mode == PetMode.Pet ? PetUI.MenuHeight(_cfg) : PetUI.ViewerMenuHeight;
             float mx = Mathf.Max(0, _cfg.PetOverlayMarginX);
             float my = Mathf.Max(0, _cfg.PetOverlayMarginY);
@@ -1287,7 +1348,7 @@ namespace DesktopPet
             if (_uwc != null && _windowApplied)
                 SetPetWindowMasked(new Vector2(W, H), new Vector2(X, Y), false);
             ApplyCharacterLayout();
-            _ui.SetOverlayRect(new Rect(mx, my, menuW, H - 2f * my), true, (int)W, (int)H);
+            _ui.SetOverlayRect(new Rect(mx, my, menuW, H - 2f * my), false, (int)W, (int)H);
 
             PetWindowStyle.SetMainWindowVisible(true);
             _ui.ShowMenu(fromTray: true);
@@ -1593,8 +1654,8 @@ namespace DesktopPet
             Vector2 start = _uwc.windowPosition;
             float sw = Screen.currentResolution.width;
             float sh = Screen.currentResolution.height;
-            float w = Mathf.Max(1f, _cfg.PetWindowWidth);
-            float h = Mathf.Max(1f, _cfg.PetWindowHeight);
+            float w = _cfg.PetSize.x;
+            float h = _cfg.PetSize.y;
             float margin = Mathf.Max(0f, _cfg.WanderScreenMargin);
             float minX = margin, maxX = Mathf.Max(margin, sw - w - margin);
             float minY = margin, maxY = Mathf.Max(margin, sh - h - margin);
@@ -1705,7 +1766,7 @@ namespace DesktopPet
                 // 副屏可能位于主屏左侧或下方，负坐标也有效。仅 (-1, -1) 表示尚未保存。
                 bool saved = _cfg.WindowX != -1 || _cfg.WindowY != -1;
                 var anchor = saved ? new Vector2(_cfg.WindowX, _cfg.WindowY) : _uwc.windowPosition;
-                var petSize = new Vector2(_cfg.PetWindowWidth, _cfg.PetWindowHeight);
+                var petSize = _cfg.PetSize;
                 var work = PetWindowStyle.WorkArea(anchor + petSize * 0.5f);
                 _collapsedPos = work.Overlaps(new Rect(anchor, petSize)) ? anchor : work.center - petSize * 0.5f;
                 if (_mode == PetMode.Pet) _uwc.windowPosition = _collapsedPos;
@@ -1769,7 +1830,8 @@ namespace DesktopPet
                 _dragStartCursor = cur;
                 _dragStartWindow = (_uwc != null && _windowApplied)
                     ? _uwc.windowPosition : Vector2.zero;
-                _downOnUI = EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
+                _downOnUI = _ui.IsPointerOnMenu(mp) ||
+                            (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject());
 
                 if (_ui.IsMenuOpen && !_ui.IsPointerOnMenu(mp))
                 {
@@ -1812,8 +1874,8 @@ namespace DesktopPet
             if (_uwc == null || !_windowApplied) return;
 
             var p = _uwc.windowPosition;
-            float W0 = _cfg.PetWindowWidth;
-            float H0 = _cfg.PetWindowHeight;
+            float W0 = _cfg.PetSize.x;
+            float H0 = _cfg.PetSize.y;
             if (_expanded)
             {
                 // 由扩展窗口位置反推折叠窗口位置，保证下次呼出时角色还在同一屏幕位置。

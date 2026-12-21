@@ -1,94 +1,215 @@
-# UmaMasCot
+# UmaMasCot 客户端（UmaAIChat）
 
 [English](README.md) | 简体中文
 
-本项目是基于 [UmaAIChat](https://github.com/KLXLjun/UmaAIChat) 的二次开发，而 UmaAIChat 又基于 [UmaViewer](https://github.com/katboi01/UmaViewer)。在此感谢两个项目及其贡献者，没有他们的工作就没有本项目。
 
-使用的额外库：[UniWindowController](https://github.com/kirurobo/UniWindowController)、[UnityWav](https://github.com/deadlyfingers/UnityWav)，同样感谢它们的开发者。
+本目录是 [UmaMasCot](../README-zh.md) 的 Unity 客户端。普通用户的环境要求、使用方法、支持范围与免责声明都在[根目录 README](../README-zh.md)。本文档说明客户端架构、构建、配置与与服务端的集成。
 
-UmaMasCot 将《赛马娘 Pretty Derby》的 3D 模型（从你本地的游戏数据中加载）呈现为可交互的**桌面宠物**或完整的**模型查看器**，并可通过 OpenAI 兼容的大模型与马娘对话。配套的 Python（FastAPI）服务端负责提示词拼接、记忆、屏幕感知与 TTS，运行时只需一个自包含的发布目录。
+## 概览
 
-### 主要功能
+| 项目 | 值 |
+| --- | --- |
+| 引擎 | Unity **2022.3.62f3c1**，Universal Render Pipeline |
+| 脚本后端 | Mono（`scriptingBackend.Standalone = Mono`） |
+| 目标平台 | Windows x64（`BuildTarget.StandaloneWindows64`） |
+| 场景 | `Assets/Scenes/Version2.unity`（`EditorBuildSettings.asset` 中唯一启用的场景） |
+| 运行时入口 | `Assets/DesktopPet/PetRuntime.cs`，通过 `[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]` 注入 |
+| 模式 | 同一 exe 内的桌宠与查看器两种模式 |
+| 窗口集成 | `Assets/Kirurobo/UniWindowController`、Win32 互操作、系统托盘 |
+| 运行时配置 | exe 旁的 `Config.json` 与 `pet_config.json`（编辑器内为项目根目录） |
+| 服务端 | 本地 Python FastAPI 进程，通常由客户端启动和收尾 |
 
-- **桌面宠物** —— 透明无边框、置顶、可拖动；右键菜单；自主走动/跑动并可开关散步模式；最小化到系统托盘、开机自启。
-- **查看器模式** —— 全屏或固定 1280×800 窗口、模型等比缩放、更换服装与动作、截图与 GIF 录制（继承自 UmaViewer）。
-- **AI 对话** —— 支持 OpenAI 兼容端点，可编辑人设与自定义设定，145 位角色默认人设，聊天记录附带 token 用量与时间小字。
-- **情绪驱动动作表情** —— 由大模型标记驱动动作与表情；全量 3103 个动作 / 115 个表情资源库可搜索添加，每类最多启用 12 项。
-- **记忆与感知** —— 长短期记忆、可选的屏幕感知与主动发言、隐私黑名单（默认关闭）。
-- **可选 TTS** —— 集成 GPT-SoVITS，默认关闭。
+场景启动后，`PetRuntime` 会创建持久的 `[DesktopPet]` 对象、隐藏旧 UmaViewer UI、创建自定义 UI、初始化服务端进程与托盘图标，并加载配置的角色。旧场景仍负责资源加载、相机与底层 UmaViewer 构建器。
 
-### 要求/安装方法（普通用户）
+## 运行时架构
 
-1. 安装你所在地区的 **Uma Musume: Pretty Derby** 版本，并在游戏设置中用 **Download All** 下载**全部**游戏数据。内置的 UmaViewer 支持：
+### 模式与角色加载
 
-   | 版本 | 支持情况 |
-   | ---- | -------- |
-   | JP（DMM） | ✓ |
-   | JP（Steam） | ✓ |
-   | KR | ✓ |
-   | Global（英文版） | ✓ |
+- **桌宠模式：** 角色有 Q 版（`mini`）资源时加载 Q 版模型。145 位角色中有 138 位带 Q 版资源，其余 7 位卫星角色在桌宠模式下回退使用正常体型。桌宠窗口透明、无边框、置顶且可拖动。
+- **查看器模式：** 加载正常体型，显示自定义入口条、聊天面板、服装条、角色切换与设置页。窗口固定为 1280×800 或全屏。
+- `PetMode` 切换会调整窗口尺寸和位置、切换角色资源，并恢复对应的相机设置。启动模式由 `pet_config.json` 的 `StartInPetMode` 决定。
+- `PetViewerInteraction` 只处理查看器输入：左键拖动旋转模型，滚轮在 `ViewerZoomMin`/`ViewerZoomMax` 内缩放，单击模型播放互动动作。
+- `PetOverlayLayout` 按当前屏幕工作区计算气泡、菜单与聊天面板所需的扩窗矩形，`PetRuntime` 再把它应用到 Win32 窗口。覆盖层扩窗不会改变角色在屏幕上的视觉大小。
 
-2. 根据版本与安装方式的不同，游戏数据可能位于**不同位置**：
+### 旧版查看器代码
 
-   - **DMM / Steam 旧版安装：** `C:\Users\<你的用户名>\AppData\LocalLow\Cygames\umamusume(?)\`
-   - **DMM / Steam 新版安装：** `...\<Umamusume 安装目录>\Umamusume_Data\Persistent(?)\`
+原始 UmaViewer 场景和脚本仍保留在 `Assets/Scripts/` 下，自定义 UI 由运行时创建。`PetRuntime.HideLegacyUI()` 会禁用场景中的 `Canvas` 组件并隐藏 `Ground` 对象，因此上游菜单不会显示。
 
-   无论哪种情况，目标目录都应包含：
+维护时需要注意：
 
-   ```text
-   <数据目录>\
-   ├── meta
-   ├── master\
-   │   └── master.mdb
-   └── dat\
-       ├── 2A\...
-       ├── 2B\...
-       └── ...\...
-   ```
+- 资源数据库、`UmaAssetManager` 与 `UmaViewerBuilder` 仍用于加载模型。
+- 依赖旧 UI 的上游功能（截图、GIF 录制、PMX/模型导出、Live 音频/歌词、Live 场景）无法从当前界面访问。
+- 不要假设旧菜单在构建后的程序中仍然可用。
 
-   数据目录由 `Config.json`（发布版在 exe 旁，编辑器版为 `UmaAIChat/Config.json`）中的 `MainPath` 字段指定，默认是 DMM 的 `LocalLow\Cygames\umamusume` 路径。若使用 Steam / 新版安装或 Global 客户端，请把 `MainPath` 改为上面的实际数据目录并重启。
+### 源码索引
 
-   > **Global / KR 用户：** 地区与工作模式的开关**不在** UmaMasCot 自己的设置页里（那些下拉框属于 UmaViewer 原版界面）。请在 `Config.json` 中设置：`Region` = `0` 表示 Global、`1` 表示日本；`WorkMode` 保持 `0`（Default）。改动需重启后生效。
+| 文件 | 职责                                                          |
+| --- |-------------------------------------------------------------|
+| `Assets/DesktopPet/PetRuntime.cs` | 运行时注入、模式切换、角色加载、窗口/相机布局、对话提交、覆盖层、服务端生命周期、托盘回调与 `PetLog`     |
+| `Assets/DesktopPet/PetUI.cs` | 动态创建气泡、聊天、右键菜单、查看器入口条、角色面板、设置页、服装条与 Toast                   |
+| `Assets/DesktopPet/PetCharaCatalog.cs` | 构建 145 位角色目录、白名单过滤、服装发现与校验、默认服装                             |
+| `Assets/DesktopPet/PetCharaNames.cs` | 主流译名、别名、日文名与可育成/卫星分组的权威表                                    |
+| `Assets/DesktopPet/PetChatService.cs` | `IChatService`、本地桩与 `RemoteChatService` HTTP 实现及契约注释        |
+| `Assets/DesktopPet/PetChatHistory.cs` | 本机 JSONL 显示历史、时间与 token 字段                                  |
+| `Assets/DesktopPet/PetModelPerformance.cs` | 把服务端返回的动作/表情资源键应用到正常或 Q 版模型，结束后恢复 idle                      |
+| `Assets/DesktopPet/PetSettingsService.cs` | 设置、记忆、感知、动作与对话端点的 HTTP 协程封装及配置数据类                           |
+| `Assets/DesktopPet/PetServerProcess.cs` | 健康检查、服务端定位、启动/复用与优雅收尾                                       |
+| `Assets/DesktopPet/PetLocalHttp.cs` | 使用 `HttpWebRequest` 且 `Proxy = null` 的本地回环 HTTP 封装（见下方代理说明） |
+| `Assets/DesktopPet/PetConfig.cs` | 读写 `pet_config.json`                                        |
+| `Assets/DesktopPet/PetWindowStyle.cs` | Win32 窗口样式、固定尺寸查看器、任务栏状态、主窗口显示/隐藏                           |
+| `Assets/DesktopPet/PetTrayIcon.cs` | 隐藏的顶层托盘窗口、从 exe 提取图标、左/右键事件                                 |
+| `Assets/DesktopPet/PetAutoStart.cs` | HKCU Run 注册表项读写                                             |
+| `Assets/DesktopPet/PetOverlayLayout.cs` | 基于工作区的定位与扩窗计算                                               |
+| `Assets/DesktopPet/PetTheme.cs` | 配色、程序化圆角 Sprite、中文字体与控件工厂                                   |
+| `Assets/DesktopPet/PetTextScrollArea.cs` | 多行输入内容测高、滚动条显隐与滚轮转发                                         |
+| `Assets/DesktopPet/PetScrollInputField.cs` | 可滚动多行输入框的 `InputField` 子类                                   |
+| `Assets/DesktopPet/PetViewerInteraction.cs` | 查看器旋转、缩放与点击互动                                               |
+| `Assets/DesktopPet/PetDualPrototype.cs`、`PetDualActor.cs`、`PetDualRegion.cs`、`PetDualProbe.cs` | 实验性 P0 双桌宠构建                                                |
+| `Assets/DesktopPet/Editor/PetBuild.cs` | `DesktopPet/Build Win64` 与 `DesktopPet/Build Dual Pet P0`   |
+| `Assets/DesktopPet/Editor/PetDiagnostics.cs` | 只读导出角色资源、角色目录与动作表情目录                                        |
+| `Assets/DesktopPet/Editor/Pet*Probe.cs` | UI、滚动、历史、对话时间与布局回归探针                                        |
+| `Assets/Scripts/...` | 上游 UmaViewer 内核与随附库                                         |
+| `UmaAIChat_legacy/` | 上游 UmaAIChat 实现                                             |
 
-3. 获取发布包，或使用 `Builds/Win64/DesktopPet/`。Python 服务端已打包在 `server/` 下（`server.exe` + `_internal`），无需单独配置服务端。
-4. 运行 `UmaDesktopPet.exe`。右键桌宠打开菜单，从菜单切换到查看器模式。
-5. 打开「设置 → LLM」，填入 API 地址 / 密钥 / 模型名即可开始对话。配置保存在服务端旁的 `server.toml` 中。
+### Windows 集成与本地 HTTP
 
-### 开发者/贡献者
+- `PetWindowStyle` 会同时移除桌宠与固定尺寸查看器的 `WS_THICKFRAME` / `WS_MAXIMIZEBOX`，桌宠模式设置 `WS_EX_TOOLWINDOW`（不占任务栏），查看器模式再恢复任务栏显示。该类还缓存主窗口句柄，供托盘最小化时显示/隐藏窗口。
+- `PetTrayIcon` 在主窗口所属的线程上创建隐藏的顶层消息窗口（owner 为主窗口），注册从 `UmaDesktopPet.exe` 提取的托盘图标，并通过加锁队列把左/右键事件交给 `PetRuntime.Update`。
+- `PetAutoStart` 读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\UmaDesktopPet`。注册表是状态权威，`pet_config.json` 中的 `AutoStartEnabled` 只是镜像。
+- 所有本地 HTTP 请求都走 `PetLocalHttp`。它使用 `HttpWebRequest` 并显式设置 `Proxy = null`，避免系统代理把 `127.0.0.1` 的请求转发出去。不要为本地回环请求重新引入 `UnityWebRequest`；开启系统代理时，这曾导致启动健康检查回归。
+- 客户端日志经 `PetLog` 写到 exe 旁的 `pet_runtime.log`。
 
-1. [Unity Hub](https://unity3d.com/get-unity/download) 并安装 **Unity 2022.3.62f3c1**（见 `UmaAIChat/ProjectSettings/ProjectVersion.txt`），较新的 2022.3.x 版本也可。
-2. 将 `UmaAIChat/` 作为 Unity 项目打开，打开 `Assets/Scenes/Version2` 场景并点击 Play。
-   - 注意：如果控制台有报错，可能需要安装 [JSON .NET For Unity](https://assetstore.unity.com/packages/tools/input-management/json-net-for-unity-11347)。
-3. Python 服务端位于 `UmaAIChatServerPy/`（conda 环境 `backend`）：`pip install -r requirements.txt`，将 `server.toml.example` 复制为 `server.toml` 并填入密钥，然后运行 `python entry.py`（或使用打包好的 `server.exe`）。
-4. 构建脚本在 `UmaAIChatServerPy/scripts/`：`build_server.py`（PyInstaller onedir → `UmaAIChat/Builds/Win64/DesktopPet/server`），以及人设库与动作表情库的生成脚本。
-   - `init_server_config.py` 从密钥文件生成机密的 `server.toml`。用 `--key-file PATH` 指定你自己的密钥文件；仓库内不含任何密钥文件。
-5. **本机服务端路径配置：** 发布版始终使用内置的 `server/server.exe`，忽略这几项。不带内置服务端的开发版则由 `pet_config.json` 提供：`ServerExecutable`（已留空——填**你自己**的 Python 解释器路径）、`ServerWorkDir`（`../UmaAIChatServerPy`，相对程序数据目录的上级，编辑器下即项目目录）、`ServerArgs`（`server/main.py --config server.toml`，相对工作目录）。这些均不含硬编码的本机解释器路径。
+### 服务端进程生命周期
 
-> **目录名：** 项目名为 **UmaMasCot**（最外层文件夹，此前为 `UmaAIChat`）。跨目录的脚本与工具都基于自身位置解析相对路径，因此最外层文件夹可自由改名，真正需要保持不变的只有内层目录名（`UmaAIChat`、`UmaAIChatServerPy`）。
+- `PetServerProcess.Ensure()` 在 Unity 编辑器中跳过。在构建后的程序中，它先请求 `GET /v1/health`；如果已有匹配的健康服务端就直接复用，否则启动服务端并按 30 次 × 0.35 秒轮询健康检查。
+- **发布形态：** exe 旁存在 `server\server.exe` 时，以 `--config server.toml`、工作目录 `server\` 运行它，忽略 `pet_config.json` 中的开发字段。
+- **开发形态：** 没有打包的 `server\server.exe` 时，使用 `ServerExecutable`、`ServerArgs` 与 `ServerWorkDir`。仓库中的 `ServerExecutable` 留空，需要填本机 Python 解释器路径，或自行手动启动服务端。
+- `PerceptionEnabled` 为 false 时，客户端会给子进程设置环境变量 `UMA_PET_DISABLE_PERCEPTION=1`。服务端看到该变量后，会在启动采集线程前关闭旧配置中的感知开启状态。
+- `PetServerProcess.Shutdown()` 由 `PetRuntime.OnApplicationQuit()` 调用：发送 `POST /v1/shutdown`，最多等三秒，再结束**由本客户端启动**的进程。复用的、原本已在运行的服务端不会被关闭。
+- HTTP 基础地址由 `ChatEndpoint` 截取 `/v1/` 之前的部分得到，例如 `http://127.0.0.1:32679/v1/chat` 对应 `http://127.0.0.1:32679`。
 
-### 仓库结构
+## 构建
 
-| 路径 | 用途 |
-| ---- | ---- |
-| `UmaAIChat/` | Unity 客户端（基于 UmaViewer）与 Windows 发布程序 |
-| `UmaAIChatServerPy/` | Python FastAPI 服务端与构建脚本 |
-| `AGENTS.md` | 详细的项目交接说明（中文） |
+### 前置条件
 
-### 功能状态
+- 安装 Unity Hub 与 **Unity 2022.3.62f3c1**，并包含 Windows Build Support。本项目使用 Mono，不需要 IL2CPP 模块。
+- 完整的仓库检出：客户端会按相对位置解析路径，角色名册在 `PetCharaNames.cs` 中。
+- 编译和构建不需要游戏数据，运行时才需要。
+- 只有构建或运行服务端才需要 Python 3.11 环境，构建客户端本身不需要。
 
-| ✓ - 完全可用 | / - 不完全可用 | x - 不可用 |
-| ------------ | ------------ | --------- |
+### 在编辑器中打开和试运行
 
-| 功能 | 可用程度 |
-| ---- | -------- |
-| 查看角色模型 / 动作 / Q 版模型 | ✓ |
-| 角色间更换服装与动作 | ✓ |
-| 桌面宠物（透明窗口、托盘、自启、自主走动） | ✓ |
-| 接入 OpenAI 兼容大模型的 AI 对话 | ✓ |
-| 可自定义的提示词 / 人设 / 角色默认人设 | ✓ |
-| 识别情绪并驱动动作与表情 | ✓ |
-| 可自定义动作与表情（全量资源库搜索） | ✓ |
-| 记忆、屏幕感知与主动发言 | ✓ |
-| 更好的界面布局与交互 | ✓ |
-| 支持更多马娘 | / |
-| GPT-SoVITS 语音合成 | / |
+1. 用 Unity 打开 `UmaAIChat/`。
+2. 打开 `Assets/Scenes/Version2`。
+3. 点 Play。
+
+编辑器会跳过透明窗口集成，也**不会自动启动服务端**。如果要在 Play 模式下测试对话，请手动启动服务端，并让 `ChatEndpoint` 指向它。透明效果、托盘、开机启动和服务端进程管理需要在构建后的 Windows 程序中测试。
+
+### 构建命令
+
+Unity 菜单：**DesktopPet → Build Win64**。
+
+命令行：
+
+```powershell
+& "<Unity 编辑器路径>\Unity.exe" -quit -batchmode `
+  -projectPath "<仓库路径>\UmaAIChat" `
+  -executeMethod DesktopPet.Editor.PetBuild.BuildWin64 `
+  -logFile "<日志路径>\client-build.log"
+```
+
+产物：
+
+- `UmaAIChat/Builds/Win64/DesktopPet/UmaDesktopPet.exe`
+- 构建脚本会把项目根目录的 `Config.json` 与 `pet_config.json` 复制到 exe 旁。
+- 构建脚本**不会**构建或复制 Python 服务端。请用 `UmaAIChatServerPy/scripts/build_server.py` 生成 `server\server.exe` 与 `server\_internal` 并放到客户端旁。
+
+一个完整可运行的目录需要客户端、`_Data` 目录、两份 JSON 配置和 `server` 目录。`Builds/` 不纳入版本控制。
+
+### 双桌宠原型
+
+`DesktopPet → Build Dual Pet P0`（或 `DesktopPet.Editor.PetBuild.BuildDualPet`）会带 `PET_DUAL_P0` 宏构建 `Builds/Win64/DualPet/UmaDualPet.exe`。这是使用本地桩的实验性双角色原型，不是标准的 `BuildWin64` 产物，也不在面向用户的文档范围内。它带有 `-dualProbe` 与 `-dualInteractiveProbe` 命令行自检；扩展前请先阅读 `PetDualPrototype.cs` 与 `PetDualProbe.cs`。
+
+### 打包检查清单
+
+1. 用 `BuildWin64` 构建客户端。
+2. 把服务端构建到 `UmaAIChat/Builds/Win64/DesktopPet/server`。
+3. Python 服务端代码有改动时，必须替换 `server\server.exe`。服务端的 `PYZ` 内嵌在可执行文件中，只更新 `_internal` 不会让代码改动生效。
+4. 检查 `Config.json`，不要包含开发者个人的 `MainPath`。
+5. 检查 `server\server.toml`，不要带出 API 密钥。建议只附带模板，让用户在设置页填写凭据。
+6. 保留随附第三方组件的许可证文件。
+
+## 配置
+
+### `Config.json`
+
+编辑器从项目根目录读取 `Config.json`；构建后的程序从 exe 同目录读取。
+
+| 字段 | 含义 |
+| --- | --- |
+| `MainPath` | 游戏数据目录的绝对路径，该目录应包含 `meta`、`master\master.mdb` 与 `dat` |
+| `Region` | `0` = Global，`1` = Japan；客户端枚举只有这两个值 |
+| `WorkMode` | 必须保持 `0`（Default）；本分支不支持其他工作模式 |
+| `RegionDetectionPassed` | 为 `true` 时跳过启动时的地区检测提示；请先设好正确的 `Region` |
+| `DownloadMissingResources` | 保持 `false`，避免写入/下载到游戏数据目录 |
+| 数据库密钥字段 | SQLite3MC 读取器使用的内置解密密钥，不要修改 |
+
+在 Windows 的 Default 模式下，启动时优先使用已有的 `MainPath`。路径无效时，客户端会依次探测本机缓存、DMM 安装记录、Steam 库和常见安装目录。自动探测失败会直接打开路径设置。查看器中的「设置 → 游戏资源路径」也可以修改路径，保存后重启生效。
+
+游戏数据只读。数据库层先尝试明文 `meta`，失败后再通过 `Sqlite3MC` 读取加密数据库；`DownloadMissingResources` 为 false 时不会向游戏目录写入任何文件。
+
+### `pet_config.json`
+
+| 分组 | 键与作用 |
+| --- | --- |
+| 启动与角色 | `StartInPetMode`、`CharaId`、`CharacterName` |
+| 窗口与覆盖层 | `PetWindowWidth/Height`、`PetExpandedWidth/Height`、`PetOverlayGap`、边距、`MenuOverlay*`、`BubbleOverlay*`、`ChatOverlay*`、`Topmost`、`TransparentMode`（`Alpha` 或 `ColorKey`） |
+| 查看器 | `ViewerWindowWidth/Height`、`ViewerReferenceWidth/Height`（1280/800）、`ViewerFullscreen`、`ViewerCameraX`、缩放上下限与速度、朝向设置、`CharaScrollSensitivity`、`SettingsScrollSensitivity` |
+| 相机 | `CameraMiniY/Z`、`CameraNormalY/Z`、`CameraFov`、`ViewerFaceY` |
+| 对话 | `ChatEndpoint`、`EnableRemoteChat`、`ChatTimeoutSeconds`、`ChatEmotionCsv`；`EnableRemoteChat=false` 可回退本地桩 |
+| 服务端进程 | `ServerExecutable`、`ServerArgs`、`ServerWorkDir`；存在打包的 `server\server.exe` 时忽略 |
+| 气泡与主动发言 | `BubbleDelaySeconds`、气泡最短/最长停留时间与间隔、`ProactiveLines`、`StubReplies` |
+| 互动 | `ClickActionSeconds`、`ClickActionKeywords`、`PerformanceActionSeconds`、`PerformanceFaceSeconds` |
+| 散步 | `WanderEnabled`、`WanderMoveWindow`、间隔、跑步概率、走/跑速度、最大距离、屏幕边距、侧面朝向与动作资源列表 |
+| 感知/自启 | `PerceptionEnabled`、`AutoStartEnabled`（镜像注册表状态） |
+| 界面文案 | `ViewerEntryNames` 等菜单文案设置 |
+| 服装 | `CurrentCostumeId`、`CharaCostumes`（各角色服装选择） |
+
+界面上的修改会写回 `pet_config.json`。窗口、相机与服务端相关的大部分值在启动时读取，手动编辑后请退出并重新启动。散步、屏幕感知与开机启动的菜单开关也会持久化到这里。
+
+### 与服务端的连接
+
+默认本地端点是 `http://127.0.0.1:32679/v1/chat`，端口必须与 `server\server.toml` 中的 `port` 一致。客户端通过 `GET /v1/health` 判断服务端是否可用，再决定复用还是启动；健康检查响应需要标识 Python 服务。全部端点与请求格式见[服务端 README](../UmaAIChatServerPy/README-zh.md)。
+
+## 功能实现说明
+
+- **对话：** `EnableRemoteChat` 为 true 时 `PetRuntime` 使用 `RemoteChatService`，否则使用 `StubChatService`。远程表单字段为 `prompt`、`emotion`、`language`、`chara`。服务端返回 `Message`、`Emotion`、`Translate`、动作/表情名称与资源键、token 统计以及可选的结构化错误。
+- **历史：** `PetChatHistory` 以 JSONL 保存显示历史，位置是 `%LOCALAPPDATA%\UmaAIChat\chat-history.jsonl`（编辑器内为 `chat-history-dev.jsonl`）。历史启动时载入用于显示，不会在重启后重新发送给服务端。
+- **人设：** 145 位角色的默认人设正文与全局自定义项由服务端管理。客户端在请求人设与对话时带上当前角色，供服务端解析默认设定。多行人设输入框使用自定义可滚动 `InputField`。
+- **动作与表情：** 服务端返回所选动作/表情的目录资源键；`PetModelPerformance` 解析正常与 Q 版资源，并在配置的停留时间后恢复 idle。
+- **记忆与感知：** UI 通过 `PetSettingsService` 读写服务端设置。屏幕感知开关会串行提交并与服务端确认；开关变化后客户端会丢弃旧的主动发言结果。`UMA_PET_DISABLE_PERCEPTION` 见上文。
+- **托盘与自启：** 托盘图标从当前 exe 提取；任务栏和托盘使用随附的应用图标。开机启动只写入当前用户的 Run 项。
+- **散步：** 开启后，运行时会周期性播放行走或奔跑循环、移动透明窗口，移动时模型转为侧面，结束后恢复 idle 与正面朝向。覆盖层打开、拖动或加载中会让位。
+- **缺失功能：** 客户端没有 TTS 播放代码；设置中的自定义 3D 模型只是占位；多桌宠只有上述 P0 原型。
+
+## 验证与诊断
+
+| 工具 | 命令或输出 |
+| --- | --- |
+| 运行日志 | exe 旁的 `pet_runtime.log`（编辑器内为项目根目录） |
+| 构建 | `-executeMethod DesktopPet.Editor.PetBuild.BuildWin64` |
+| 仅编译检查 | `Unity.exe -quit -batchmode -projectPath "<仓库路径>\UmaAIChat" -logFile "<日志>"` |
+| 角色资源盘点 | `DesktopPet/Dump Character Assets` 或 `DesktopPet.Editor.PetDiagnostics.DumpCharacterAssets` |
+| 角色目录盘点 | `DesktopPet/Dump Chara Catalog` 或 `DesktopPet.Editor.PetDiagnostics.DumpCharaCatalog` |
+| 动作表情盘点 | `DesktopPet/Dump Performance Catalog` 或 `DesktopPet.Editor.PetDiagnostics.DumpPerformanceCatalog` |
+| UI 布局回归 | `-executeMethod DesktopPet.Editor.PetUiLayoutProbe.RunRegression` |
+| 人设输入框滚动测试 | `-executeMethod DesktopPet.Editor.PetUiScrollProbe.Run` |
+| 对话时间格式测试 | `-executeMethod DesktopPet.Editor.PetChatTimeProbe.Run` |
+| 历史记录测试 | `-executeMethod DesktopPet.Editor.PetHistoryProbe.Run` |
+| UI 接口测试 | `-executeMethod DesktopPet.Editor.PetUiProbe.Probe` |
+
+盘点结果写入被版本控制忽略的 `UmaViewer_docs/verification/`；全新克隆中该目录可能不存在，遇到路径错误时请先创建。构建产物与验证日志同样不纳入发布仓库。
+
+## 第三方组件与许可证
+
+客户端包含或随附 UmaViewer 及多个库。它们各自的许可证文件为准，例如 `Assets/Kirurobo/UniWindowController/LICENSE.md`、`Assets/Plugins/Lame-For-Unity/LICENSE`、`Assets/Scripts/uGIF/LICENSE.txt`。部分随附库的许可证文件位于各自代码目录旁，再分发前请逐一检查。游戏衍生图片与角色翻译文本仍受[根目录免责声明](../README-zh.md#免责声明)所述权利人约束。

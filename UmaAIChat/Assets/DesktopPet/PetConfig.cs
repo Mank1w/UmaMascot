@@ -27,6 +27,19 @@ namespace DesktopPet
 
         public int PetWindowWidth = 160;
         public int PetWindowHeight = 200;
+        // 原始宽高始终代表 100%，避免反复缩放累积舍入误差。
+        public const int MinPetScale = 80;
+        public const int MaxPetScale = 120;
+        public int PetScalePercent = 100;
+
+        public Vector2 PetSizeAt(int percent)
+        {
+            float scale = Mathf.Clamp(percent, MinPetScale, MaxPetScale) / 100f;
+            return new Vector2(Mathf.Max(1, Mathf.RoundToInt(PetWindowWidth * scale)),
+                               Mathf.Max(1, Mathf.RoundToInt(PetWindowHeight * scale)));
+        }
+
+        public Vector2 PetSize => PetSizeAt(PetScalePercent);
 
         /// <summary>UI 相对角色的方位偏好："Right" 表示优先让 UI 出现在角色右侧；空间不足时自动反向。</summary>
         public string PetExpandedSide = "Right";
@@ -42,7 +55,7 @@ namespace DesktopPet
 
         /// <summary>三种覆盖层各自的尺寸。窗口 = 角色区 + 间距 + 对应 UI + 留白，不再共用一套大窗口。</summary>
         public int MenuOverlayWidth = 220;
-        /// <summary>右键菜单最小高度；实际高度取 max(本值, PetUI.MenuContentHeight=384)，改小不会裁掉新增的开机启动 / 最小化项。</summary>
+        /// <summary>右键菜单最小高度；实际高度不小于当前菜单内容。</summary>
         public int MenuOverlayHeight = 384;
         public int BubbleOverlayWidth = 560;
         public int BubbleOverlayHeight = 150;
@@ -265,7 +278,13 @@ namespace DesktopPet
                 if (File.Exists(FilePath))
                 {
                     var data = JsonUtility.FromJson<PetConfigData>(File.ReadAllText(FilePath));
-                    if (data != null) return data;
+                    if (data != null)
+                    {
+                        // 旧版 JsonUtility 反序列化缺失的整数字段时可能返回 0。
+                        data.PetScalePercent = data.PetScalePercent == 0 ? 100 :
+                            Mathf.Clamp(data.PetScalePercent, PetConfigData.MinPetScale, PetConfigData.MaxPetScale);
+                        return data;
+                    }
                 }
             }
             catch (Exception e)

@@ -110,10 +110,32 @@ namespace DesktopPet.Editor
                 ui.ShowMenu();
                 ui.ShowMenu();
                 Check(!ui.IsChatOpen, "menu and chat visible together");
-                ui.SetOverlayRect(new Rect(24, 24, 220, 384), false, 444, 432);
-                Resize(ui, root, 444, 432);
-                VerifyBounds(root, menu);
-                VerifyText(menu);
+                var panel = menu.Find("SizePanel");
+                var sizeButton = menu.Find("Border/Inner/PetSize").GetComponent<Button>();
+                int preview = 0;
+                void RecordScale(int percent) => preview = percent;
+                ui.OnPetScaleChanged += RecordScale;
+                foreach (bool right in new[] { false, true })
+                {
+                    ui.SetOverlayRect(new Rect(24, 24, PetUI.PetMenuWidth, PetUI.MenuContentHeight), right, 380, 484);
+                    Resize(ui, root, 380, 484);
+                    VerifyBounds(root, menu);
+                    Check(!panel.gameObject.activeSelf, "size panel starts closed");
+                    sizeButton.onClick.Invoke();
+                    Pump(ui);
+                    VerifyBounds(root, panel);
+                    VerifyText(menu);
+                    var slider = panel.GetComponentInChildren<Slider>();
+                    Check(slider.value == 100 && slider.direction == Slider.Direction.BottomToTop, "scale default");
+                    slider.value = 140;
+                    Check(preview == 120, "scale upper bound");
+                    slider.value = 40;
+                    Check(preview == 80, "scale lower bound");
+                    panel.Find("Inner/Reset").GetComponent<Button>().onClick.Invoke();
+                    Check(preview == 100 && ui.IsMenuOpen, "scale reset");
+                    sizeButton.onClick.Invoke();
+                }
+                ui.OnPetScaleChanged -= RecordScale;
                 ui.HideMenu(true);
                 Check(ui.IsChatOpen, "menu failed to restore chat");
             }
@@ -123,6 +145,7 @@ namespace DesktopPet.Editor
             Resize(ui, root, 268, 328);
             ui.ShowMenu(fromTray: true);
             Check(!chat.gameObject.activeSelf && menu.rect.width == 220, "viewer tray");
+            Check(!menu.Find("Border/Inner/PetSize").gameObject.activeSelf, "viewer size row");
             VerifyBounds(root, menu);
             VerifyText(menu);
             ui.HideMenu();
@@ -248,6 +271,12 @@ namespace DesktopPet.Editor
 
         private static void VerifyEdges()
         {
+            var cfg = new PetConfigData();
+            Check(cfg.PetSize == new Vector2(160, 200) && cfg.PetSizeAt(80) == new Vector2(128, 160)
+                  && cfg.PetSizeAt(120) == new Vector2(192, 240), "pet scale dimensions");
+            cfg.PetScalePercent = 115;
+            Check(JsonUtility.FromJson<PetConfigData>(JsonUtility.ToJson(cfg)).PetSize == new Vector2(184, 230),
+                  "pet scale roundtrip");
             int cases = 0;
             var baseline = Matrix4x4.Perspective(30, 0.8f, 0.1f, 100);
             foreach (var area in new[] { new Rect(0, 60, 2560, 1540), new Rect(-1366, 40, 1366, 728),
