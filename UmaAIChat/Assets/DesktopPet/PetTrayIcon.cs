@@ -10,6 +10,7 @@ namespace DesktopPet
     public enum PetTrayAction
     {
         ShowPet,   // 左键：直接呼出桌宠
+        Hide, Quit,
         Menu       // 右键：呼出菜单栏
     }
 
@@ -168,11 +169,12 @@ namespace DesktopPet
         private static volatile bool _shuttingDown;
 
         /// <summary>主线程调用，先取得 Unity 主窗口作为托盘窗口的 owner。</summary>
-        public static bool Init(string tooltip)
+        public static bool Init(string tooltip, bool nativeMenu = false)
         {
 #if !UNITY_EDITOR
             if (_thread != null && _thread.IsAlive) return true;
             if (!string.IsNullOrEmpty(tooltip)) _tooltip = tooltip;
+            _nativeMenu = nativeMenu;
             _shuttingDown = false;
             _ownerWnd = PetWindowStyle.MainWindow;
             if (_ownerWnd == IntPtr.Zero)
@@ -296,6 +298,18 @@ namespace DesktopPet
         {
             try
             {
+                if (msg == TestMenu && _nativeMenu)
+                {
+                    _testingMenu = true;
+                    try { Popup(new POINT { x = wParam.ToInt32(), y = lParam.ToInt32() }); }
+                    finally { _testingMenu = false; }
+                    return IntPtr.Zero;
+                }
+                if (msg == 0x121 && _testingMenu && _activeMenu != IntPtr.Zero) // WM_ENTERIDLE
+                {
+                    CheckPopup();
+                    return IntPtr.Zero;
+                }
                 if (msg == WmAppShutdown)
                 {
                     RemoveIcon();
@@ -335,8 +349,76 @@ namespace DesktopPet
         private static void EnqueueMenuAtCursor()
         {
             POINT pt;
-            if (GetCursorPos(out pt)) Enqueue(PetTrayAction.Menu, pt.x, pt.y);
+            if (GetCursorPos(out pt))
+            {
+                if (_nativeMenu) Popup(pt);
+                else Enqueue(PetTrayAction.Menu, pt.x, pt.y);
+            }
             else Enqueue(PetTrayAction.Menu);
+        }
+
+        // Use the shell's menu sizing, edge handling and dismissal even while Unity is hidden.
+        [DllImport("user32.dll")] private static extern IntPtr CreatePopupMenu();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(IntPtr menu, uint flags, UIntPtr id, string label);
+        [DllImport("user32.dll")] private static extern int TrackPopupMenuEx(IntPtr menu, uint flags, int x, int y, IntPtr owner, IntPtr parameters);
+        [DllImport("user32.dll")] private static extern bool DestroyMenu(IntPtr menu);
+        [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] private static extern bool GetMenuItemRect(IntPtr window, IntPtr menu, uint item, out MenuBounds rect);
+        [DllImport("user32.dll")] private static extern bool EndMenu();
+        [StructLayout(LayoutKind.Sequential)] private struct MenuBounds { public int left, top, right, bottom; }
+        private static bool _nativeMenu;
+        private static IntPtr _activeMenu;
+        private static volatile bool _testingMenu;
+        internal static volatile bool MenuVerified;
+        private static POINT _anchor;
+        private const uint TestMenu = 0x8003;
+
+        internal static void TestPopup(int x, int y)
+        {
+            MenuVerified = false;
+            PostMessage(_hWnd, TestMenu, (IntPtr)x, (IntPtr)y);
+        }
+
+        private static void Popup(POINT point)
+        {
+            if (_activeMenu != IntPtr.Zero) return;
+            var menu = CreatePopupMenu();
+            if (menu == IntPtr.Zero) { Enqueue(PetTrayAction.Menu, point.x, point.y); return; }
+            _activeMenu = menu;
+            _anchor = point;
+            try
+            {
+                AppendMenu(menu, 0, (UIntPtr)1, "桌面成员");
+                AppendMenu(menu, 0, (UIntPtr)2, "显示桌宠");
+                AppendMenu(menu, 0, (UIntPtr)3, "最小化到托盘");
+                AppendMenu(menu, 0x800, UIntPtr.Zero, null);
+                AppendMenu(menu, 0, (UIntPtr)4, "退出");
+                SetForegroundWindow(_hWnd);
+                // TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN
+                int choice = TrackPopupMenuEx(menu, 0x12A, point.x, point.y, _hWnd, IntPtr.Zero);
+                PostMessage(_hWnd, 0, IntPtr.Zero, IntPtr.Zero);
+                if (!_testingMenu && choice >= 1 && choice <= 4)
+                    Enqueue(choice == 1 ? PetTrayAction.Menu : choice == 2 ? PetTrayAction.ShowPet :
+                        choice == 3 ? PetTrayAction.Hide : PetTrayAction.Quit, point.x, point.y);
+            }
+            finally
+            {
+                DestroyMenu(menu);
+                _activeMenu = IntPtr.Zero;
+            }
+        }
+
+        private static void CheckPopup()
+        {
+            if (GetMenuItemRect(IntPtr.Zero, _activeMenu, 0, out var first) &&
+                GetMenuItemRect(IntPtr.Zero, _activeMenu, 4, out var last))
+            {
+                var dx = Math.Max(first.left - _anchor.x, _anchor.x - last.right);
+                var dy = Math.Max(first.top - _anchor.y, _anchor.y - last.bottom);
+                MenuVerified = dx < 40 && dy < 120 && first.top < last.bottom;
+                PetLog.Write($"Tray popup: cursor={_anchor.x},{_anchor.y} items={first.left},{first.top}..{last.right},{last.bottom} adjacent={MenuVerified}");
+            }
+            EndMenu();
         }
 
         private static void AddIcon()

@@ -378,6 +378,7 @@ public class UmaViewerUI : MonoBehaviour
 
     public void LoadFacialPanels(FaceDrivenKeyTarget target)
     {
+        if (UmaAssetManager.IsDesktopMemberLoad) return;
         currentFaceDrivenKeyTarget = target;
         if(FacialList)
         foreach (UmaUIContainer ui in FacialList.GetComponentsInChildren<UmaUIContainer>(true))
@@ -460,6 +461,7 @@ public class UmaViewerUI : MonoBehaviour
     //修改(Mini角色表情滑条修复)
     public void LoadFacialPanelsMini(Material Eye, Material MayuL, Material MayuR, Material Mouth)
     {
+        if (UmaAssetManager.IsDesktopMemberLoad) return;
         currentFaceDrivenKeyTarget = null;
         foreach (UmaUIContainer ui in FacialList.GetComponentsInChildren<UmaUIContainer>(true))
         {
@@ -525,6 +527,7 @@ public class UmaViewerUI : MonoBehaviour
 
     public void LoadEmotionPanels(FaceEmotionKeyTarget target)
     {
+        if (UmaAssetManager.IsDesktopMemberLoad) return;
         if (EmotionList)
         foreach (UmaUIContainer ui in EmotionList.content.GetComponentsInChildren<UmaUIContainer>())
         {
@@ -1625,6 +1628,7 @@ public class UmaViewerUI : MonoBehaviour
 
     public void LoadColorSetButtons()
     {
+        if (UmaAssetManager.IsDesktopMemberLoad) return;
         ClearColorSetButtons();
 
         var uma = Builder.CurrentUMAContainer;

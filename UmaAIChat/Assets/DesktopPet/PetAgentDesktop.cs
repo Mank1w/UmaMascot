@@ -1,7 +1,6 @@
 #if PET_DUAL_P0 || UNITY_EDITOR
 using System;
 using System.Collections;
-using System.IO;
 using System.Linq;
 using UnityEngine;
 using UnityEngine.UI;
@@ -10,40 +9,53 @@ namespace DesktopPet
 {
     internal sealed partial class PetAgentDesktop
     {
-        private readonly PetAgentSession[] _slots = new PetAgentSession[2];
+        private readonly PetAgentSession[] _slots = new PetAgentSession[PetRoster.Capacity];
         private readonly MonoBehaviour _host;
+        private readonly Canvas _plane;
         private readonly RectTransform _root;
         private readonly Button[] _tabs = new Button[2];
         private readonly Text[] _tabTitles = new Text[2];
-        private readonly int[] _tabStates = { int.MinValue, int.MinValue };
+        private readonly PetAgentSession[] _tabMembers = new PetAgentSession[2];
+        private readonly int[] _tabStates = new int[2];
         private PetAgentSession _focus;
         private RectTransform _page;
         private Rect _bounds;
+        internal Rect Bounds => _bounds;
         private Vector2 _screen;
+        private int _displayRevision;
         private int _revision;
-        private bool _busy, _starting = true;
+        private bool _busy;
+        private readonly PetRoster _book;
+        public Action<PetDualActor> BeforeOpen;
+        public string Api => "http://127.0.0.1:" + (Testing ? "32681" : "32680") + "/v1/";
         private Text _status;
         public readonly bool Testing = Environment.GetCommandLineArgs().Contains("-agentProbe");
 
-        public PetAgentDesktop(MonoBehaviour host, PetConfigData cfg, RectTransform canvas, PetDualActor[] actors)
+        public PetAgentDesktop(MonoBehaviour host, PetConfigData cfg, PetDualActor[] actors, PetRoster book)
         {
             _host = host;
-            string url = "http://127.0.0.1:" + (Testing ? "32681" : "32680") + "/v1/agents/";
-            string folder = Testing ? Path.Combine(Application.temporaryCachePath, Guid.NewGuid().ToString("N")) :
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UmaAIChat", "agents");
+            _book = book;
             if (!Testing)
             {
-                cfg.ChatEndpoint = url + "chat";
+                cfg.ChatEndpoint = Api + "agents/chat";
                 cfg.PerceptionEnabled = false;
                 PetServerProcess.Ensure(host, cfg, true);
             }
-            _root = PetTheme.Node(canvas, "AgentPanel");
+            _plane = PetDisplays.CreatePlane(host.transform, "AgentControls", 110);
+            _root = PetTheme.Node(_plane.transform, "AgentPanel");
             var bar = PetTheme.Panel(_root, "Sessions", PetTheme.PanelBg, true).rectTransform;
             Place(bar, 0, 0, 540, 52);
+            for (int i = 0; i < actors.Length; i++)
+                if (actors[i] != null) Attach(i, actors[i], book.live[i]);
             for (int i = 0; i < 2; i++)
             {
-                var member = _slots[i] = new PetAgentSession(host, actors[i], i, folder, url);
-                _tabs[i] = ButtonAt(bar, member.Name, 8 + 151 * i, 8, 144, () => Open(member.Actor));
+                int index = i;
+                _tabs[i] = ButtonAt(bar, "", 8 + 151 * i, 8, 144, () =>
+                {
+                    if (_focus == null) return;
+                    var target = index == 0 ? _focus : Next();
+                    if (target != null) Open(target.Actor);
+                });
                 _tabTitles[i] = _tabs[i].GetComponentInChildren<Text>();
             }
             ButtonAt(bar, "记忆", 316, 8, 76, () => Settings(false));
@@ -55,13 +67,43 @@ namespace DesktopPet
 
         private IEnumerator Connect()
         {
-            // 首次创建时，保证同角色的 A 档案优先认领旧库。
-            yield return _slots[0].Connect();
-            yield return _slots[1].Connect();
-            _starting = false;
+            foreach (var session in _slots)
+                if (session != null) yield return session.Connect();
         }
 
-        private PetAgentSession For(PetDualActor actor) => actor == _slots[0].Actor ? _slots[0] : _slots[1];
+        public PetAgentSession Attach(int slot, PetDualActor actor, PetRoster.Member record)
+        {
+            return _slots[slot] = new PetAgentSession(_host, actor, record, _book.Folder, Api + "agents/");
+        }
+
+        public void Detach(int slot)
+        {
+            var session = _slots[slot];
+            Remove(session.Actor);
+            UnityEngine.Object.Destroy(session.UI.gameObject);
+            for (int i = 0; i < _tabMembers.Length; i++)
+                if (_tabMembers[i] == session) _tabMembers[i] = null;
+            _slots[slot] = null;
+        }
+
+        public PetAgentSession For(PetDualActor actor)
+        {
+            foreach (var s in _slots)
+                if (s != null && s.Actor == actor) return s;
+            return null;
+        }
+
+        private PetAgentSession Next()
+        {
+            int index = Array.IndexOf(_slots, _focus);
+            for (int i = 1; i < _slots.Length; i++)
+            {
+                var s = _slots[(index+i)%_slots.Length];
+                if (s != null && s.Active) return s;
+            }
+            return null;
+        }
+
         public int Unread(PetDualActor actor) => For(actor).Unread;
         public bool Hit(Vector2 point) => _focus != null && _bounds.Contains(point);
         public bool Focused(PetDualActor actor) => _focus != null && _focus.Actor == actor;
@@ -69,12 +111,14 @@ namespace DesktopPet
         public void Open(PetDualActor actor)
         {
             if (!actor.Present) return;
+            BeforeOpen?.Invoke(actor);
+            actor.Stop();
             Close();
             _focus = For(actor);
             _focus.Unread = 0;
             _root.gameObject.SetActive(true);
             _root.SetAsLastSibling();
-            if (!_starting && !_focus.Ready) _host.StartCoroutine(_focus.Connect());
+            if (!_focus.Ready) _host.StartCoroutine(_focus.Connect());
             Position(new Vector2(Screen.width, Screen.height));
             _focus.UI.OpenChat();
         }
@@ -106,18 +150,22 @@ namespace DesktopPet
 
         public void Shutdown()
         {
-            foreach (var member in _slots) member.Disconnect();
+            foreach (var member in _slots) member?.Disconnect();
             if (!Testing) PetServerProcess.Shutdown();
         }
 
         private void Position(Vector2 size)
         {
             _screen = size;
-            float h = Mathf.Min(574, size.y);
-            _bounds = new Rect(Mathf.Round((size.x - 540) / 2), Mathf.Round((size.y - h) / 2), 540, h);
-            PetTheme.Place(_root, Vector2.zero, Vector2.zero, _bounds.size, _bounds.position);
-            var chat = _bounds;
-            chat.height -= 52;
+            _displayRevision = PetDisplays.Revision;
+            var display = PetDisplays.At(_focus.Actor.Area.center);
+            var layout = new Vector2(540, 616);
+            float scale = display.ScaleFor(layout.x, layout.y);
+            _bounds = display.Fit(new Rect(display.area.center - layout * scale / 2, layout * scale));
+            _plane.scaleFactor = scale;
+            PetTheme.Place(_root, Vector2.zero, Vector2.zero, layout, _bounds.position / scale);
+            var chat = new Rect(_bounds.position / scale, layout - new Vector2(0, 52));
+            _focus.UI.SetAgentScale(scale);
             _focus.UI.SetOverlayRect(chat, true, (int)size.x, (int)size.y);
         }
 
@@ -125,28 +173,31 @@ namespace DesktopPet
         {
             if (_focus == null) return;
             if (!_page && !_focus.UI.IsChatOpen) { Close(); return; }
-            if (_screen != size) Position(size);
-            for (int i = 0; i < _slots.Length; i++)
+            if (_screen != size || _displayRevision != PetDisplays.Revision) Position(size);
+            for (int i = 0; i < 2; i++)
             {
-                var s = _slots[i];
+                var s = i == 0 ? _focus : Next();
                 var tab = _tabs[i];
+                tab.gameObject.SetActive(s != null);
+                if (s == null) continue;
                 tab.interactable = s.Active;
                 tab.image.color = _focus == s ? PetTheme.UserBubble : PetTheme.PanelHeader;
-                int display = !s.Active ? -2 : s.Unread > 0 ? s.Unread : s.UI.IsWaitingReply ? -1 : 0;
-                if (_tabStates[i] == display) continue;
-                _tabStates[i] = display;
+                int state = !s.Active ? -2 : s.Unread > 0 ? s.Unread : s.UI.IsWaitingReply ? -1 : 0;
+                if (_tabMembers[i] == s && _tabStates[i] == state) continue;
+                _tabStates[i] = state;
+                _tabMembers[i] = s;
                 _tabTitles[i].text = s.Name + (!s.Active ? "  已移出" : s.Unread > 0 ? "  • " + s.Unread :
                     s.UI.IsWaitingReply ? "  …" : "");
             }
             region.Add(_bounds, (int)size.y);
         }
 
-        private static void Place(RectTransform rt, float x, float y, float w, float h)
+        internal static void Place(RectTransform rt, float x, float y, float w, float h)
         {
             PetTheme.Place(rt, Vector2.up, Vector2.up, new Vector2(w, h), new Vector2(x, -y));
         }
 
-        private static Text Label(Transform root, string value, float x, float y, float w, float h)
+        internal static Text Label(Transform root, string value, float x, float y, float w, float h)
         {
             var label = PetTheme.Label(root, "Text", value, 15, PetTheme.TextMain);
             Place(label.rectTransform, x, y, w, h);
@@ -154,7 +205,7 @@ namespace DesktopPet
             return label;
         }
 
-        private static Button ButtonAt(Transform root, string value, float x, float y, float w,
+        internal static Button ButtonAt(Transform root, string value, float x, float y, float w,
             Action action, bool accent = false)
         {
             var btn = PetTheme.Button(root, "Button", value, accent ? PetTheme.UserBubble :
@@ -184,7 +235,7 @@ namespace DesktopPet
             _focus.UI.CloseChat();
             ResetPage();
             _page = PetTheme.Panel(_root, "Profile", PetTheme.PanelBg, true).rectTransform;
-            Place(_page, 0, 52, 540, _bounds.height - 52);
+            Place(_page, 0, 52, 540, _root.sizeDelta.y - 52);
             _status = Label(_page, "", 18, 8, 504, 32);
             _status.color = PetTheme.Accent;
             Change("state", new PetAgentSession.Identity(), state =>

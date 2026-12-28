@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
 import subprocess
 import tempfile
 import threading
@@ -33,6 +34,53 @@ class FakeModel(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+def capacity(env):
+    import csv
+    import psutil
+    import win32pdh as pdh
+
+    with subprocess.Popen([BUILD / "UmaAgentPet.exe", "-agentProbe", "-capacityProbe",
+                           "-logFile", BUILD / "capacity.log"], cwd=BUILD, env=env) as client:
+        process = psutil.Process(client.pid)
+        query = pdh.OpenQuery()
+        counters = []
+        start = time.monotonic()
+        try:
+            with (BUILD / "p3-resources.csv").open("w", newline="") as out:
+                rows = csv.writer(out)
+                rows.writerow(["time", "cpu_percent_machine", "rss_mb", "private_mb", "vram_mb", "handles"])
+                while client.poll() is None:
+                    if time.monotonic() - start > 420:
+                        client.terminate()
+                        raise TimeoutError("capacity probe")
+                    if not counters:
+                        objects = pdh.EnumObjectItems(None, None, "GPU Process Memory", 400)[1]
+                        for item in set(objects):
+                            if item.startswith(f"pid_{client.pid}_"):
+                                path = pdh.MakeCounterPath((None, "GPU Process Memory", item, None, -1, "Dedicated Usage"))
+                                counters.append(pdh.AddCounter(query, path))
+                    vram = -1
+                    if counters:
+                        try:
+                            pdh.CollectQueryData(query)
+                            vram = sum(pdh.GetFormattedCounterValue(c, pdh.PDH_FMT_LARGE)[1] for c in counters)
+                        except Exception:
+                            pass
+                    try:
+                        mem = process.memory_info()
+                        rows.writerow([time.strftime("%H:%M:%S") + f".{int(time.time()*1000)%1000:03d}",
+                                       round(process.cpu_percent() / psutil.cpu_count(), 2), mem.rss // 1048576,
+                                       mem.private // 1048576, vram // 1048576, process.num_handles()])
+                    except psutil.NoSuchProcess:
+                        break
+                    out.flush()
+                    time.sleep(.25)
+        finally:
+            pdh.CloseQuery(query)
+        client.wait(timeout=10)
+        return client.returncode
+
+
 def probe(tmp: Path, model: ThreadingHTTPServer):
     with socket.socket() as test:
         test.bind(("127.0.0.1", PORT))
@@ -59,12 +107,17 @@ def probe(tmp: Path, model: ThreadingHTTPServer):
             raise TimeoutError("等待 P1 服务超时")
         log = BUILD / "pet_runtime.log"
         offset = log.stat().st_size if log.exists() else 0
-        client = subprocess.run([BUILD / "UmaAgentPet.exe", "-agentProbe", "-logFile",
-                                 BUILD / "agent_probe.log"], cwd=BUILD, timeout=150)
+        if "--capacity" in sys.argv:
+            rc = capacity(env)
+            required = ["P3_PASS"]
+        else:
+            rc = subprocess.run([BUILD / "UmaAgentPet.exe", "-agentProbe", "-logFile",
+                                 BUILD / "agent_probe.log"], cwd=BUILD, timeout=150).returncode
+            required = ["AGENT_PASS", "P2_PASS"]
         lines = log.read_bytes()[offset:].decode("utf-8", errors="replace")
         print(lines)
-        if client.returncode or "AGENT_PASS" not in lines:
-            raise RuntimeError("P1 验证失败")
+        if rc or not all(item in lines for item in required):
+            raise RuntimeError("AgentPet 验证失败")
     finally:
         if server.poll() is None:
             try:

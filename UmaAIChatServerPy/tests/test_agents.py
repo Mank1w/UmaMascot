@@ -1,5 +1,6 @@
 """只使用临时库和可阻塞假上游，不读取本机配置或调用在线服务。"""
 import json
+import sqlite3
 import os
 import time
 import tempfile
@@ -206,4 +207,78 @@ class AgentTests(unittest.TestCase):
         self.post("state", dict(self.a, instance_id=self.b["instance_id"]), 409)
         self.post("memory/add", self.b, 422, scope=self.a["agent_id"], text="非法")
         self.assertEqual(404, self.client.post("/v1/chat").status_code)
+        for _ in range(4):
+            self.post("open", dict(agent_id=uid(), instance_id=uid()), chara_id=1002)
         self.post("open", dict(agent_id=uid(), instance_id=uid()), 409, chara_id=1002)
+
+    def meet(self, action, pair, status=200, **extra):
+        r = self.client.post("/v1/encounters/"+action, json=dict(pair, **extra))
+        self.assertEqual(status, r.status_code, r.text)
+        return r.json()
+
+    def pair(self):
+        return dict(self.a, peer=self.b, encounter_id=uid())
+
+    def test_social_privacy_order_and_cooldown(self):
+        self.open()
+        self.post("persona", self.a, text="SECRET_BODY", user_title="SECRET_NAME")
+        self.post("memory/add", self.b, text="共享 SECRET_MEMORY", scope="*")
+        self.post("chat", self.a, prompt="SECRET_CHAT", request_id=uid())
+        self.fake.calls.clear()
+        pair = self.pair()
+        self.meet("start", pair)
+        self.meet("start", self.pair(), 409)
+        self.meet("turn", pair, 409, index=1)
+        for i in range(4):
+            result = self.meet("turn", pair, index=i)
+            self.assertEqual((self.a, self.b)[i % 2]["agent_id"], result["agent_id"])
+            if i == 0:
+                self.assertEqual(result, self.meet("turn", pair, index=i))
+        self.assertEqual(4, len(self.fake.calls))
+        self.assertNotIn("SECRET", str(self.fake.calls))
+        self.assertIn("回答", self.fake.calls[1][-1]["content"])
+        self.assertFalse(self.sessions.active[self.b["agent_id"]].memory.ctx.turns)
+        self.assertEqual("COOLDOWN", self.meet("start", self.pair())["code"])
+        self.meet("end", pair)
+        self.meet("end", pair)
+
+    def test_social_late_and_limit(self):
+        self.open()
+        pair = self.pair()
+        self.meet("start", pair)
+        def blocked(*args, **kwargs):
+            self.fake.started.set()
+            self.fake.release.wait(3)
+            return True, "late", {}
+        with patch.object(self.sessions.social, "_request", blocked), ThreadPoolExecutor() as pool:
+            delayed = pool.submit(self.meet, "turn", pair, 409, index=0)
+            self.assertTrue(self.fake.started.wait(2))
+            self.post("chat", self.b, prompt="interrupt", request_id=uid())
+            self.fake.release.set()
+            delayed.result()
+        db = self.sessions.active[self.a["agent_id"]].memory.db
+        for _ in range(9):
+            self.assertFalse(db.reserve_encounter(uid(), time.time()))
+        self.assertEqual("DAILY_LIMIT", self.meet("start", self.pair())["code"])
+
+    def test_social_failure_and_erase(self):
+        self.open()
+        pair = self.pair()
+        self.meet("start", pair)
+        with patch.object(self.fake, "post", side_effect=OSError()) as call:
+            self.assertFalse(self.meet("turn", pair, index=0)["ok"])
+            self.assertEqual(1, call.call_count)
+        self.assertIsNone(self.sessions.meeting)
+        erase = dict(agent_id=self.a["agent_id"], chara_id=1001)
+        self.post("memory/add", self.a, text="仅自己")
+        self.post("memory/add", self.a, text="共享偏好", scope="*")
+        self.post("erase", erase, 409)
+        self.post("leave", self.a)
+        self.post("erase", erase)
+        self.post("erase", erase)
+        self.post("open", dict(self.a, instance_id=uid()), 409, chara_id=1001)
+        self.assertEqual(1, self.post("state", self.b)["shared_count"])
+        with sqlite3.connect(self.sessions.path) as db:
+            for query in ("SELECT * FROM profiles WHERE id=?", "SELECT * FROM memories WHERE scope=?"):
+                self.assertIsNone(db.execute(query, (erase["agent_id"],)).fetchone())
+        db.close()

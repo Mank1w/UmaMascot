@@ -60,19 +60,26 @@ namespace DesktopPet
             var main = UmaViewerMain.Instance;
             if (main != null && main.WaitingForGamePath)
             {
+#if !PET_DUAL_P0
+                if (!string.IsNullOrWhiteSpace(PetConfig.Load().CustomModelPath))
+                {
+                    StartRuntime(go);
+                    return;
+                }
+#endif
                 PetLog.Write("Game resources unavailable, waiting for folder selection");
-                PetGamePathPanel.ShowStartup(go.transform, main, () => StartRuntime(go));
+                PetGamePathPanel.ShowStartup(go.transform, main, path => StartRuntime(go, path));
                 return;
             }
             StartRuntime(go);
         }
 
-        private static void StartRuntime(GameObject go)
+        private static void StartRuntime(GameObject go, string modelPath = null)
         {
 #if PET_DUAL_P0
             go.AddComponent<PetDualPrototype>();
 #else
-            go.AddComponent<PetRuntime>();
+            go.AddComponent<PetRuntime>().StartupModelPath = modelPath;
 #endif
         }
     }
@@ -150,6 +157,10 @@ namespace DesktopPet
         private string _currentCostumeId = "00";
         private PetViewerInteraction _interaction;
         private PetModelPerformance _performance;
+        private PetVoice _voice;
+        internal PetCustomModel CustomModel { get; private set; }
+        internal string StartupModelPath { private get; set; }
+        private bool MissingGame => UmaViewerMain.Instance != null && UmaViewerMain.Instance.WaitingForGamePath;
 
         // 切换模型：角色目录、当前角色、Q 版缺失时的降级标志、跨模式打开面板的挂起请求。
         private List<PetCharaInfo> _catalog = new List<PetCharaInfo>();
@@ -237,7 +248,7 @@ namespace DesktopPet
                 (int)_cfg.PetSize.x, (int)_cfg.PetSize.y);
             if (_mode == PetMode.Pet) { StartBubbleLoop(); StartWanderLoop(); }
 
-            StartCoroutine(LoadCharacterRoutine(_mode == PetMode.Pet));
+            StartCoroutine(LoadInitialModel());
             StartCoroutine(DiagnoseTransparency());
             _ui.SetFullscreenState(_cfg.ViewerFullscreen);
             ApplyViewerFullscreenAtStart();
@@ -282,6 +293,9 @@ namespace DesktopPet
             uiGo.transform.SetParent(transform, false);
             _ui = uiGo.AddComponent<PetUI>();
             _ui.Build(_cfg);
+            _voice = uiGo.AddComponent<PetVoice>();
+            _voice.Init(_cfg, _ui);
+            _ui.ApplyCustomModel = ChangeCustomModel;
             _ui.OnSubmit += OnChatSubmit;
             _ui.OnRequestViewer += () => SwitchMode(PetMode.Viewer);
             _ui.OnRequestPet += () => SwitchMode(PetMode.Pet);
@@ -289,7 +303,11 @@ namespace DesktopPet
             _ui.OnSelectCostume += SetCostume;
             _ui.OnSelectChara += SetChara;
             _ui.OnRequestCharaPanel += RequestCharaPanel;
-            _ui.OnPreviewPerformance += item => { if (_performance != null) _performance.Preview(item); };
+            _ui.OnPreviewPerformance += item =>
+            {
+                if (CustomModel != null) CustomModel.Trigger(item.name);
+                else if (_performance != null) _performance.Preview(item);
+            };
             _ui.OnToggleFullscreen += ToggleFullscreen;
             _ui.OnToggleWander += SetWanderEnabled;
             _ui.OnPetScaleChanged += PreviewPetScale;
@@ -344,7 +362,7 @@ namespace DesktopPet
 
         public void SetCostume(string costumeId)
         {
-            if (_loading || string.IsNullOrEmpty(costumeId)) return;
+            if (CustomModel != null || _loading || string.IsNullOrEmpty(costumeId)) return;
             if (!ListCostumeIds().Contains(costumeId)) return;
             if (costumeId == _currentCostumeId) return;
             _currentCostumeId = costumeId;
@@ -367,7 +385,7 @@ namespace DesktopPet
             }
             var info = PetCharaCatalog.Find(_catalog, id);
             if (info == null) { _ui.ShowToast("角色目录中没有该角色"); return; }
-            if (id == _cfg.CharaId && _loaded)
+            if (id == _cfg.CharaId && _loaded && CustomModel == null)
             {
                 _ui.ShowToast("当前已经是「" + info.DisplayName + "」");
                 return;
@@ -375,6 +393,8 @@ namespace DesktopPet
 
             // 废弃在途对话回调：旧回复不得补入气泡 / 播放动作 / 关闭新一轮等待态（§3.2.4）。
             if (_ui != null) _ui.CancelPending();
+            _voice.StopAll();
+            ClearCustomModel();
 
             _cfg.CharaId = id;
             _cfg.CharacterName = info.DisplayName;
@@ -418,6 +438,12 @@ namespace DesktopPet
         /// <summary>桌宠模式的右键菜单入口：先切到查看器，加载完成后自动打开角色面板。</summary>
         private void RequestCharaPanel()
         {
+            if (MissingGame) { _ui.ShowToast("切换内置角色需要游戏资源"); return; }
+            if (CustomModel != null && _catalog.Count == 0)
+            {
+                EnsureCatalog(UmaViewerMain.Instance);
+                if (_catalog.Count == 0) { _ui.ShowToast("内置角色目录尚未就绪"); return; }
+            }
             if (_mode == PetMode.Pet)
             {
                 if (_loading) { _ui.ShowToast("模型加载中，请稍候"); return; }
@@ -430,7 +456,8 @@ namespace DesktopPet
 
         private void RefreshCostumeBar()
         {
-            if (_ui != null) _ui.SetCostumes(_charaInfo, ListCostumeIds(), _currentCostumeId);
+            if (_ui != null) _ui.SetCostumes(_charaInfo,
+                CustomModel == null ? ListCostumeIds() : new List<string>(), _currentCostumeId);
         }
 
         private void SetupWindow()
@@ -695,8 +722,9 @@ namespace DesktopPet
                 if (_transitionHiddenRenderers.Count > 0) return;
                 var builder = UmaViewerBuilder.Instance;
                 var container = builder != null ? builder.CurrentUMAContainer : null;
-                if (container == null) return;
-                foreach (var r in container.GetComponentsInChildren<Renderer>(false))
+                Transform root = CustomModel != null ? CustomModel.transform : container != null ? container.transform : null;
+                if (root == null) return;
+                foreach (var r in root.GetComponentsInChildren<Renderer>(false))
                 {
                     if (r != null && r.enabled)
                     {
@@ -898,6 +926,126 @@ namespace DesktopPet
 
         // ---------------------------------------------------------------- 模型加载
 
+        private IEnumerator LoadInitialModel()
+        {
+            string path = StartupModelPath ?? _cfg.CustomModelPath;
+            if (!string.IsNullOrWhiteSpace(path))
+                yield return LoadCustom(path, StartupModelPath == null);
+            if (CustomModel != null) yield break;
+            if (!MissingGame) yield return LoadCharacterRoutine(_mode == PetMode.Pet);
+            else
+            {
+                // 没有游戏资源且外部文件失效时仍保留可交互的修复入口。
+                SwitchMode(PetMode.Viewer);
+                _ui.OpenSettingsPanel();
+            }
+        }
+
+        private void ChangeCustomModel(string path)
+        {
+            if (_loading) { _ui.ShowToast("模型加载中，请稍候"); return; }
+            if (!string.IsNullOrEmpty(path))
+            {
+                StartCoroutine(LoadCustom(path, false));
+                return;
+            }
+            if (MissingGame) { _ui.ShowToast("恢复内置角色需要先设置游戏资源路径并重启"); return; }
+            if (CustomModel == null && string.IsNullOrEmpty(_cfg.CustomModelPath))
+            {
+                _ui.ShowToast("正在使用内置角色");
+                return;
+            }
+            StartCoroutine(RestoreBuiltin());
+        }
+
+        private IEnumerator RestoreBuiltin()
+        {
+            // 资源索引或预加载失败时保留仍可用的自定义实例与配置。
+            _interaction.SetCharaId(_cfg.CharaId);
+            yield return LoadCharacterRoutine(EffectiveMini());
+            var builder = UmaViewerBuilder.Instance;
+            if (builder == null || builder.CurrentUMAContainer == null ||
+                builder.CurrentUMAContainer.GetComponentInChildren<Renderer>() == null)
+            {
+                if (builder != null && builder.CurrentUMAContainer != null) builder.UnloadUma();
+                _petUsesNormalBody = false;
+                ApplyCharacterLayout();
+                _ui.ShowToast("内置角色加载失败，请检查游戏资源");
+                yield break;
+            }
+            ClearCustomModel();
+            RefreshCostumeBar();
+            _ui.ShowToast(PetConfig.Save(_cfg) ? "已恢复角色模型" : "恢复仅本次生效，配置写入失败");
+        }
+
+        private void ClearCustomModel()
+        {
+            _cfg.CustomModelPath = "";
+            _ui.ModelField("");
+            if (CustomModel == null) return;
+            CustomModel.Release();
+            CustomModel = null;
+            Resources.UnloadUnusedAssets();
+        }
+
+        private IEnumerator LoadCustom(string path, bool startup)
+        {
+            _loading = true;
+            PetCustomModel model = null;
+            string error = null;
+            yield return PetCustomModel.Load(path, (result, message) => { model = result; error = message; });
+            _loading = false;
+            if (model == null)
+            {
+                _ui.ShowToast(error ?? "模型加载失败");
+                PetLog.Write("Custom model load failed: " + error);
+                yield break;
+            }
+
+            _interaction.SetCharaId(_cfg.CharaId);
+            _performance.SetCharaId(_cfg.CharaId);
+            var builder = UmaViewerBuilder.Instance;
+            if (builder != null && builder.CurrentUMAContainer != null) builder.UnloadUma();
+            ClearCustomModel();
+            CustomModel = model;
+            _cfg.CustomModelPath = path;
+            _ui.ModelField(path);
+            _petUsesNormalBody = false;
+            model.Fit(_cfg, _mode == PetMode.Pet);
+            ApplyCharacterLayout();
+            RefreshCostumeBar();
+            _loaded = true;
+            if (!startup) _ui.ShowToast(PetConfig.Save(_cfg) ? "自定义模型已加载" : "模型仅本次生效，配置写入失败");
+            PetLog.Write("Custom model loaded");
+        }
+
+        private void EnsureCatalog(UmaViewerMain main)
+        {
+            if (main == null || main.AbList == null || main.AbList.Count == 0) return;
+            // 资源索引就绪后构建一次角色目录：只收可育成 + 卫星马娘，排除 NPC 与路人。
+            if (_catalog.Count == 0)
+            {
+                try
+                {
+                    _catalog = PetCharaCatalog.Build(UmaDatabaseController.Instance, main.AbList,
+                        (cid, sub) =>
+                        {
+                            var costume = main.Costumes != null
+                                ? main.Costumes.FirstOrDefault(x => x.CharaId == cid && x.BodyTypeSub == sub)
+                                : null;
+                            return costume != null ? costume.DressName : string.Empty;
+                        });
+                    _ui.SetCharaCatalog(_catalog, _cfg.CharaId);
+                    var summary = PetCharaCatalog.DumpLines(_catalog);
+                    PetLog.Write("Catalog: " + string.Join(" / ", summary.Take(4).ToArray()));
+                }
+                catch (Exception e)
+                {
+                    PetLog.Write("ERROR: catalog build failed: " + e);
+                }
+            }
+        }
+
         private IEnumerator LoadCharacterRoutine(bool mini)
         {
             if (_loading) yield break;
@@ -937,28 +1085,7 @@ namespace DesktopPet
                 }
             }
 
-            // 资源索引就绪后构建一次角色目录：只收可育成 + 卫星马娘，排除 NPC 与路人。
-            if (_catalog.Count == 0)
-            {
-                try
-                {
-                    _catalog = PetCharaCatalog.Build(UmaDatabaseController.Instance, main.AbList,
-                        (cid, sub) =>
-                        {
-                            var costume = main.Costumes != null
-                                ? main.Costumes.FirstOrDefault(x => x.CharaId == cid && x.BodyTypeSub == sub)
-                                : null;
-                            return costume != null ? costume.DressName : string.Empty;
-                        });
-                    _ui.SetCharaCatalog(_catalog, _cfg.CharaId);
-                    var summary = PetCharaCatalog.DumpLines(_catalog);
-                    PetLog.Write("Catalog: " + string.Join(" / ", summary.Take(4).ToArray()));
-                }
-                catch (Exception e)
-                {
-                    PetLog.Write("ERROR: catalog build failed: " + e);
-                }
-            }
+            EnsureCatalog(main);
 
             _charaInfo = PetCharaCatalog.Find(_catalog, _cfg.CharaId);
             if (_charaInfo == null)
@@ -1139,6 +1266,11 @@ namespace DesktopPet
         public void SwitchMode(PetMode mode)
         {
             if (_loading) return;
+            if (mode == PetMode.Pet && MissingGame && CustomModel == null)
+            {
+                _ui.ShowToast("请先在设置中加载可用模型");
+                return;
+            }
             if (_loaded && _mode == mode) return;
             // 模式切换会直接重设窗口尺寸，先收尾可能仍在进行的扩窗过渡，
             // 避免协程拿着旧尺寸 / 旧窗口句柄状态继续等待或残留隐藏 alpha。
@@ -1166,7 +1298,16 @@ namespace DesktopPet
                 pet ? (int)_cfg.PetSize.y : (int)ViewerWindowedSize().y);
             if (pet) { StartBubbleLoop(); StartWanderLoop(); }
             else { StopBubbleLoop(); StopWanderLoop(); }
-            StartCoroutine(LoadCharacterRoutine(pet));
+            if (CustomModel != null)
+            {
+                CustomModel.Fit(_cfg, pet);
+                if (_charaPanelPending && !pet)
+                {
+                    _charaPanelPending = false;
+                    _ui.OpenCharaPanel();
+                }
+            }
+            else if (!MissingGame) StartCoroutine(LoadCharacterRoutine(pet));
         }
 
         private void Quit()
@@ -1195,6 +1336,7 @@ namespace DesktopPet
                 return;
             }
             _trayHidden = true;
+            _voice.StopAll();
             ForceOverlayWindowCleanup();
             if (_ui != null)
             {
@@ -1397,6 +1539,7 @@ namespace DesktopPet
 
         private void OnChatSubmit(string text)
         {
+            _voice.StopSpeech();
             // 一次提交只追加一次用户句；序号在 PetUI.Submit 中已递增并进入等待态（§3.2.4）。
             _ui.AppendMessage(true, text);
             int serial = _ui.CurrentRequestSerial;
@@ -1417,8 +1560,19 @@ namespace DesktopPet
                 else
                     _ui.AppendMessage(false, shown);
                 // 错误只形成一条提示，不播放动作。
-                if (!isError && _performance != null) _performance.Play(reply);
+                if (!isError && reply != null) PresentReply(reply);
             });
+        }
+
+        private void PresentReply(ChatReply reply)
+        {
+            if (CustomModel != null)
+            {
+                CustomModel.Trigger(reply.Action);
+                CustomModel.Trigger(reply.Face);
+            }
+            else if (_performance != null) _performance.Play(reply);
+            if (!_trayHidden) _voice.Speak(reply.DisplayText);
         }
 
         private void StartBubbleLoop()
@@ -1446,13 +1600,13 @@ namespace DesktopPet
                     ChatReply reply = null;
                     yield return PullProactive(r => reply = r);
                     // 拉取期间可能已打开聊天、菜单或切换形态，显示与动作一起重新判断。
-                    if (reply != null && !string.IsNullOrEmpty(reply.DisplayText) &&
+                    if (reply != null && string.IsNullOrEmpty(reply.Code) && !string.IsNullOrEmpty(reply.DisplayText) &&
                         _ui.CanPullProactive && revision == _ui.PerceptionRevision &&
                         _mode == PetMode.Pet && !_ui.Suspended && !_ui.IsChatOpen && !_ui.IsMenuOpen && !_wanderActive)
                     {
                         float stay = UnityEngine.Random.Range(_cfg.BubbleMinSeconds, _cfg.BubbleMaxSeconds);
                         _ui.ShowBubble(reply.DisplayText, stay);
-                        if (_performance != null) _performance.Play(reply);
+                        PresentReply(reply);
                     }
                 }
                 yield return new WaitForSeconds(
@@ -1530,7 +1684,8 @@ namespace DesktopPet
             _wanderActive = false;
             SetWanderYaw(false, 0f, null);
             SetWanderRootMotion(false);
-            if (_performance != null) _performance.RestoreIdle();
+            if (CustomModel != null) CustomModel.Trigger("Idle");
+            else if (_performance != null) _performance.RestoreIdle();
         }
 
         /// <summary>
@@ -1579,6 +1734,7 @@ namespace DesktopPet
         /// </summary>
         private void LateUpdate()
         {
+            if (CustomModel != null) CustomModel.Speaking(_voice.Speaking);
             if (!_wanderActive || _wanderContainer == null) return;
             _wanderContainer.rotation = Quaternion.Euler(0f, _wanderYaw, 0f);
         }
@@ -1642,12 +1798,13 @@ namespace DesktopPet
         {
             var builder = UmaViewerBuilder.Instance;
             var container = builder != null ? builder.CurrentUMAContainer : null;
-            if (container == null || _uwc == null) yield break;
-            bool mini = container.IsMini;
+            Transform root = CustomModel != null ? CustomModel.transform : container != null ? container.transform : null;
+            if (root == null || _uwc == null) yield break;
+            bool mini = container != null && container.IsMini;
             bool run = UnityEngine.Random.value < Mathf.Clamp01(_cfg.WanderRunChance);
-            string normal, miniAsset;
-            if (!PickWanderMotion(run, mini, out normal, out miniAsset)) yield break;
-            string motion = mini ? miniAsset : normal;
+            string normal = null, miniAsset = null;
+            if (CustomModel == null && !PickWanderMotion(run, mini, out normal, out miniAsset)) yield break;
+            string motion = CustomModel != null ? (run ? "Run" : "Walk") : (mini ? miniAsset : normal);
             if (string.IsNullOrEmpty(motion)) yield break;
 
             // UWC windowPosition 以主屏左下为原点、向上为正；窗口左下角即角色区左下角。
@@ -1679,9 +1836,10 @@ namespace DesktopPet
             float yaw = yawSign * Mathf.Abs(_cfg.WanderSideYaw);
 
             _wanderActive = true;
-            SetWanderYaw(true, yaw, container.transform);
+            SetWanderYaw(true, yaw, root);
             SetWanderRootMotion(true);
-            if (_performance != null) _performance.PlayHold(normal, miniAsset, seconds + 0.4f);
+            if (CustomModel != null) CustomModel.Trigger(motion);
+            else if (_performance != null) _performance.PlayHold(normal, miniAsset, seconds + 0.4f);
             PetLog.Write("Wander: " + (run ? "run" : "walk") + ", yaw=" + yaw + ", motion=" + motion +
                          ", from=" + start + ", to=" + target + ", seconds=" + seconds);
 
@@ -1707,7 +1865,8 @@ namespace DesktopPet
             _wanderActive = false;
             SetWanderYaw(false, 0f, null);
             SetWanderRootMotion(false);
-            if (_performance != null) _performance.RestoreIdle();
+            if (CustomModel != null) CustomModel.Trigger("Idle");
+            else if (_performance != null) _performance.RestoreIdle();
         }
 
         // ---------------------------------------------------------------- 输入

@@ -174,7 +174,9 @@ namespace DesktopPet
                 _faceCo = StartCoroutine(ResetFaceAfter(faceSeconds, container, mini));
         }
 
-        private static void LoadMotion(UmaContainerCharacter container, string name)
+        internal UmaAssetManager.BundleOwner Owner;
+
+        private void LoadMotion(UmaContainerCharacter container, string name)
         {
             var main = UmaViewerMain.Instance;
             if (main == null || main.AbList == null) return;
@@ -182,8 +184,11 @@ namespace DesktopPet
             if (!main.AbList.TryGetValue(name, out entry) || entry == null) return;
             try
             {
-                UmaAssetManager.LoadAssetBundle(entry);
-                container.LoadAnimation(entry);
+                UmaAssetManager.WithOwner(Owner, () =>
+                {
+                    UmaAssetManager.LoadAssetBundle(entry);
+                    container.LoadAnimation(entry);
+                });
                 PetLog.Write("Performance motion: " + name);
             }
             catch (Exception e)

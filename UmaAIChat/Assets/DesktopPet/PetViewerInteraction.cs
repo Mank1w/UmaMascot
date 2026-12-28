@@ -60,16 +60,18 @@ namespace DesktopPet
             var cam = Camera.main;
             var builder = UmaViewerBuilder.Instance;
             var container = builder != null ? builder.CurrentUMAContainer : null;
-            if (cam == null || container == null) return;
+            var custom = _runtime.CustomModel;
+            Transform root = custom != null ? custom.transform : container != null ? container.transform : null;
+            if (cam == null || root == null) return;
 
-            DisableEyeTrackingOnce(container);
+            if (custom == null) DisableEyeTrackingOnce(container);
 
             bool overUI = EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
 
             if (!overUI && Input.GetMouseButtonDown(0))
             {
                 _downPos = Input.mousePosition;
-                _downOnModel = HitModel(Input.mousePosition, container);
+                _downOnModel = HitModel(Input.mousePosition, root);
                 _dragging = false;
             }
 
@@ -92,7 +94,8 @@ namespace DesktopPet
                 if (_downOnModel && !_dragging &&
                     ((Vector2)Input.mousePosition - _downPos).sqrMagnitude < 100f)
                 {
-                    PlayClickAction(container);
+                    if (custom != null) custom.Trigger("Click");
+                    else PlayClickAction(container);
                 }
                 _downOnModel = false;
                 _dragging = false;
@@ -105,7 +108,7 @@ namespace DesktopPet
                     _cfg.ViewerZoomMin, _cfg.ViewerZoomMax);
             }
 
-            container.transform.rotation = Quaternion.Euler(0f, _yaw, 0f);
+            root.rotation = Quaternion.Euler(0f, _yaw, 0f);
 
             // 最远端保持全身构图（脚完整）；拉近时相机 y 抬向脸部，脚压出画面属预期。
             cam.transform.position = new Vector3(_cfg.ViewerCameraX, ComputeCameraY(_distance), _distance);
@@ -135,7 +138,7 @@ namespace DesktopPet
         }
 
         /// <summary>Renderer.bounds 射线 + 屏幕 AABB 兜底，不依赖 Collider / PhysicsRaycaster。</summary>
-        private bool HitModel(Vector2 screenPos, UmaContainerCharacter container)
+        private bool HitModel(Vector2 screenPos, Transform container)
         {
             Bounds bounds = default(Bounds);
             bool initialized = false;
@@ -233,6 +236,7 @@ namespace DesktopPet
         {
             _charaId = id;
             _yaw = 0f;
+            _distance = Mathf.Clamp(_cfg.CameraNormalZ, _cfg.ViewerZoomMin, _cfg.ViewerZoomMax);
             if (_actionCo != null)
             {
                 StopCoroutine(_actionCo);

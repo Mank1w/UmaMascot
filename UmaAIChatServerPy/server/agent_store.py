@@ -55,6 +55,9 @@ class AgentStore(MemoryStore):
                          id TEXT PRIMARY KEY, chara_id INTEGER NOT NULL, persona TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS imports (
                          source TEXT PRIMARY KEY, owner TEXT NOT NULL)""")
+            conn.execute("CREATE TABLE IF NOT EXISTS deleted_profiles (id TEXT PRIMARY KEY)")
+            if conn.execute("SELECT 1 FROM deleted_profiles WHERE id=?", (self.agent_id,)).fetchone():
+                raise ProfileConflict()
             existing = conn.execute("SELECT * FROM profiles WHERE id=?", (self.agent_id,)).fetchone()
             if existing:
                 if existing["chara_id"] != entry["id"]:
@@ -99,3 +102,31 @@ class AgentStore(MemoryStore):
                                  (uuid.uuid4().hex, self.agent_id, "legacy", text,
                                   normalize_text(text), "", now, now, 0))
             return persona
+
+    def erase(self, chara_id):
+        """仅删除已离桌档案。保留迁移标记，禁止重试或旧 open 复活数据。"""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS deleted_profiles (id TEXT PRIMARY KEY)")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='profiles'").fetchone():
+                row = conn.execute("SELECT chara_id FROM profiles WHERE id=?", (self.agent_id,)).fetchone()
+                if row and row[0] != chara_id:
+                    raise ProfileConflict()
+                conn.execute("DELETE FROM profiles WHERE id=?", (self.agent_id,))
+            conn.execute("DELETE FROM memories WHERE scope=?", (self.agent_id,))
+            conn.execute("INSERT OR IGNORE INTO deleted_profiles VALUES (?)", (self.agent_id,))
+
+    def reserve_encounter(self, peer, now, limit=10, cooldown=600):
+        import datetime
+        day = datetime.date.fromtimestamp(now).isoformat()
+        pair = ":".join(sorted((self.agent_id, peer)))
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS encounters (day TEXT, pair TEXT, started REAL)")
+            conn.execute("DELETE FROM encounters WHERE day<>? AND started<=?", (day, now-cooldown))
+            if conn.execute("SELECT count(*) FROM encounters WHERE day=?", (day,)).fetchone()[0] >= limit:
+                return "DAILY_LIMIT"
+            if conn.execute("SELECT 1 FROM encounters WHERE pair=? AND started>?", (pair, now-cooldown)).fetchone():
+                return "COOLDOWN"
+            conn.execute("INSERT INTO encounters VALUES (?,?,?)", (day, pair, now))
+            return ""

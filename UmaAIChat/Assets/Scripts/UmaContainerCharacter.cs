@@ -279,6 +279,9 @@ public partial class UmaContainerCharacter : UmaContainer
                 }
             }
         }
+        // The global viewer toggles retain renderers and materials via listeners.
+        // Desktop members have their own UI and can be removed independently.
+        if (UmaAssetManager.IsDesktopMemberLoad) return;
         foreach (var rend in Renderers)
         {
             for (int i = 0; i < rend.sharedMaterials.Length; i++)
@@ -2351,7 +2354,7 @@ public partial class UmaContainerCharacter : UmaContainer
 
     public void SetupBoneHandles()
     {
-        if (IsLive) return;
+        if (IsLive || UmaAssetManager.IsDesktopMemberLoad) return;
         UIHandleCharacterRoot rootHandle = UIHandleCharacterRoot.CreateAsChild(this);
 
         var humanBones = GetHumanBones();

@@ -26,6 +26,11 @@ namespace DesktopPet
         // P1 第二档案。0 自动选择另一位，也允许与 CharaId 相同。
         public int AgentSecondCharaId = 0;
         public string CharacterName = "特别周";
+        public string CustomModelPath = "";
+        public string TtsEndpoint = "";
+        public string AsrEndpoint = "";
+        public string TtsVoice = "";
+        public string TtsLanguage = "1";
 
         public int PetWindowWidth = 160;
         public int PetWindowHeight = 200;
@@ -299,15 +304,17 @@ namespace DesktopPet
             return fallback;
         }
 
-        public static void Save(PetConfigData data)
+        public static bool Save(PetConfigData data)
         {
             try
             {
                 File.WriteAllText(FilePath, JsonUtility.ToJson(data, true), System.Text.Encoding.UTF8);
+                return true;
             }
             catch (Exception e)
             {
                 Debug.LogWarning("[DesktopPet] 配置写入失败: " + e.Message);
+                return false;
             }
         }
     }

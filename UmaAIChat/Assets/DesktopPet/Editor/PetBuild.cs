@@ -28,10 +28,16 @@ namespace DesktopPet.Editor
             Build("Builds/Win64/DualPet/UmaDualPet.exe", true);
         }
 
-        [MenuItem("DesktopPet/Build Agents P1")]
+        [MenuItem("DesktopPet/Build Agents P3")]
         public static void BuildAgents()
         {
-            Build("Builds/Win64/AgentPet/UmaAgentPet.exe", true, true);
+            bool timing = PlayerSettings.enableFrameTimingStats;
+            try
+            {
+                PlayerSettings.enableFrameTimingStats = true;
+                Build("Builds/Win64/AgentPet/UmaAgentPet.exe", true, true);
+            }
+            finally { PlayerSettings.enableFrameTimingStats = timing; }
         }
 
         private static void Build(string relative, bool dual, bool agents = false)

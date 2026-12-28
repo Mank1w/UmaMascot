@@ -40,26 +40,24 @@ namespace DesktopPet
         public int Unread;
         public bool Ready { get; private set; }
         public string Status { get; private set; }
+        public Identity Address => Bind(new Identity());
         public bool Active => _instance != null;
 
-        public PetAgentSession(MonoBehaviour host, PetDualActor actor, int slot, string folder, string url)
+        public PetAgentSession(MonoBehaviour host, PetDualActor actor, PetRoster.Member record, string folder, string url)
         {
             _host = host;
             _url = url;
             Actor = actor;
-            _primary = slot == 0;
-            Name = (_primary ? "A  " : "B  ") + actor.Info.DisplayName;
-            Directory.CreateDirectory(folder);
-            string key = Path.Combine(folder, slot + "-" + actor.Info.Id + ".id");
-            if (!File.Exists(key)) File.WriteAllText(key, NewId());
-            _id = Guid.ParseExact(File.ReadAllText(key).Trim(), "N").ToString("N");
+            _primary = record.number == 1;
+            Name = record.Label(actor.Info);
+            _id = record.id;
             History = new PetChatHistory(Path.Combine(folder, _id + ".jsonl"));
-            var owner = new GameObject("Profile " + slot);
+            var owner = new GameObject("Profile " + record.number);
             owner.transform.SetParent(host.transform, false);
             UI = owner.AddComponent<PetUI>();
             UI.Build(new PetConfigData { CharaId = actor.Info.Id, CharacterName = Name }, History);
             UI.SetMode(true);
-            UI.HideChatClose();  // P1 由共用的档案栏提供关闭按钮。
+            UI.HideChatClose();  // 由共用的档案栏提供关闭按钮。
             UI.CanSubmit = () => Ready;
             UI.OnSubmit += Send;
             Activate();

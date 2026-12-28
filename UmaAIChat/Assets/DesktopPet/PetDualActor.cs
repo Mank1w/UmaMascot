@@ -8,7 +8,7 @@ using UnityEngine.UI;
 
 namespace DesktopPet
 {
-    // 一个槽位独占小相机、材质、动画状态和展示矩形。只缓存本轮试验用的两套服装和普通体型。
+    // 一个槽位独占小相机、材质、动画状态和展示矩形。移出时释放模型及渲染纹理。
     internal sealed class PetDualActor
     {
         public readonly PetCharaInfo Info;
@@ -33,6 +33,20 @@ namespace DesktopPet
         private float _speed, _yaw, _nextWalk;
         private Quaternion _front;
         private int _outfit;
+        public string Costume => (Mini ? Info.MiniCostumes : Info.Costumes)[_outfit];
+        public void Face(float direction)
+        {
+            if (Model) Model.transform.rotation = direction == 0 ? _front :
+                Quaternion.Euler(0, -direction * 65 * (_cfg.WanderYawInvert ? -1 : 1), 0);
+        }
+
+        public void EndSocial()
+        {
+            Face(0);
+            _motion.RestoreIdle();
+            Stop();
+        }
+
 
         public PetDualActor(PetCharaInfo info, int index, PetConfigData cfg, Transform canvas)
         {
@@ -46,6 +60,7 @@ namespace DesktopPet
             Image.raycastTarget = false;
             _motion = canvas.gameObject.AddComponent<PetModelPerformance>();
             _motion.Init(cfg, info.Id);
+            _motion.Owner = new UmaAssetManager.BundleOwner();
             var view = new GameObject("Portrait " + info.Id);
             view.transform.SetParent(canvas.parent, false);
             Camera = view.AddComponent<Camera>();
@@ -58,18 +73,29 @@ namespace DesktopPet
             Camera.farClipPlane = 10f;
             Camera.fieldOfView = cfg.CameraFov;
             Camera.transform.rotation = Quaternion.Euler(0, 180, 0);
-            Camera.targetTexture = new RenderTexture((int)Size.x * 2, (int)Size.y * 2, 24, RenderTextureFormat.ARGB32);
-            Image.texture = Camera.targetTexture;
+            ResizeTarget(2);
             Image.gameObject.SetActive(false);
         }
 
-        public IEnumerator Load(bool mini, bool change = false)
+        private void ResizeTarget(int factor)
+        {
+            var old = Camera.targetTexture;
+            Camera.targetTexture = new RenderTexture((int)Size.x * factor, (int)Size.y * factor, 24, RenderTextureFormat.ARGB32);
+            Image.texture = Camera.targetTexture;
+            if (old)
+            {
+                old.Release();
+                UnityEngine.Object.Destroy(old);
+            }
+        }
+
+        public IEnumerator Load(bool mini, bool change = false, string saved = null)
         {
             if (Loading) yield break;
             mini &= Info.HasMini;
             var options = mini ? Info.MiniCostumes : Info.Costumes;
             if (options.Count == 0) yield break;
-            int outfit = change ? (_outfit + 1) % Mathf.Min(2, options.Count) : 0;
+            int outfit = change ? (_outfit + 1) % options.Count : Mathf.Max(0, options.IndexOf(saved));
             string costume = options[outfit];
             string key = (mini ? "mini/" : "normal/") + costume;
             Loading = true;
@@ -78,18 +104,29 @@ namespace DesktopPet
             if (!_models.TryGetValue(key, out model))
             {
                 var main = UmaViewerMain.Instance;
-                var entry = main.Characters.First(c => c.Id == Info.Id);
+                var entry = main.Characters.FirstOrDefault(c => c.Id == Info.Id)
+                    ?? new CharaEntry { Id = Info.Id, Name = Info.DisplayName };
                 var preload = PetRuntime.BuildPreloadList(main, entry, mini, costume);
                 // PreLoadAndRun 忙时会丢弃请求，等待释放再提交。回调只置位，不跨帧持有 Builder。
-                while (UmaAssetManager.LoadCoroutine != null) yield return null;
+                float wait = Time.realtimeSinceStartup + 45;
+                while (UmaAssetManager.LoadCoroutine != null)
+                {
+                    if (Time.realtimeSinceStartup > wait)
+                    {
+                        PetLog.Write("Preload queue timeout " + Info.Id);
+                        Loading = false;
+                        yield break;
+                    }
+                    yield return null;
+                }
                 bool ready = false;
-                UmaAssetManager.PreLoadAndRun(preload, () => ready = true);
+                UmaAssetManager.PreLoadAndRun(preload, () => ready = true, _motion.Owner);
                 float until = Time.realtimeSinceStartup + 45;
                 while (!ready && Time.realtimeSinceStartup < until) yield return null;
                 try
                 {
                     if (!ready) throw new TimeoutException("preload");
-                    model = Assemble(entry, costume, mini);
+                    UmaAssetManager.WithOwner(_motion.Owner, () => model = Assemble(entry, costume, mini));
                     _models.Add(key, model);
                 }
                 catch (Exception ex)
@@ -167,6 +204,7 @@ namespace DesktopPet
         {
             bool shown = value && Present && Model;
             if (Model) Model.gameObject.SetActive(shown);
+            if (shown) _activeUntil = Time.time + .5f;
             Camera.enabled = shown;
             Image.gameObject.SetActive(shown);
         }
@@ -178,20 +216,34 @@ namespace DesktopPet
 
         public void MoveTo(Vector2 position, Vector2 desktop)
         {
-            Position = new Vector2(Mathf.Round(Mathf.Clamp(position.x, 0, desktop.x - Size.x)),
-                Mathf.Round(Mathf.Clamp(position.y, 0, desktop.y - Size.y)));
+            var display = PetDisplays.At(position + Size / 2);
+            Position = display.Fit(new Rect(position, Size)).position;
+        }
+
+        private float _activeUntil;
+        public void ScheduleRender(bool active, bool overloaded)
+        {
+            if (!Visible) return;
+            int period = overloaded ? 3 : 2;
+            bool idle = !active && !Moving && Time.time >= _activeUntil;
+            int factor = overloaded && idle ? 1 : 2;
+            bool resize = Camera.targetTexture.width != (int)Size.x * factor;
+            if (resize) ResizeTarget(factor);
+            Camera.enabled = resize || !idle || (Time.frameCount + _layer) % period == 0;
         }
 
         public void React(ChatReply reply)
         {
             if (Loading || !Model || !Present) return;
             Stop();
+            _activeUntil = Time.time + 5;
             _motion.Play(reply);
         }
 
         public void Greet(bool clap)
         {
             Stop();
+            _activeUntil = Time.time + 5;
             _motion.Play(new ChatReply {
                 ActionAsset = "3d/motion/event/body/type00/anm_eve_type00_" + (clap ? "clap01_loop" : "hello02_01_loop"),
                 ActionMiniAsset = "3d/motion/mini/event/body/type00/anm_min_eve_type00_" + (clap ? "clap01_loop" : "hello04_loop"),
@@ -205,9 +257,10 @@ namespace DesktopPet
             var normal = run ? _cfg.WanderRunAssets : _cfg.WanderWalkAssets;
             var small = run ? _cfg.WanderRunMiniAssets : _cfg.WanderWalkMiniAssets;
             if (normal == null || normal.Length == 0 || small == null || small.Length == 0) return;
-            float dir = Area.center.x < desktop.x * 0.5f ? 1f : -1f;
+            var display = PetDisplays.At(Area.center).area;
+            float dir = Area.center.x < display.center.x ? 1f : -1f;
             _target = Position + new Vector2(dir * UnityEngine.Random.Range(0.5f, 1f) * _cfg.WanderMaxDistance, 0);
-            _target.x = Mathf.Clamp(_target.x, 0, desktop.x - Size.x);
+            _target.x = Mathf.Clamp(_target.x, display.xMin, display.xMax - Size.x);
             _yaw = -dir * _cfg.WanderSideYaw * (_cfg.WanderYawInvert ? -1 : 1);
             _speed = Mathf.Max(20, run ? _cfg.WanderRunSpeed : _cfg.WanderWalkSpeed);
             int i = UnityEngine.Random.Range(0, Mathf.Min(normal.Length, small.Length));
@@ -239,10 +292,19 @@ namespace DesktopPet
 
         public void Dispose()
         {
+            Show(false);
+            _motion.Bind(null);
+            _motion.Owner.Dispose();
+            UnityEngine.Object.Destroy(_motion);
+            foreach (var model in _models.Values)
+                if (model) UnityEngine.Object.Destroy(model.gameObject);
+            _models.Clear();
+            UnityEngine.Object.Destroy(Image.gameObject);
             var texture = Camera.targetTexture;
             Camera.targetTexture = null;
             texture.Release();
             UnityEngine.Object.Destroy(texture);
+            UnityEngine.Object.Destroy(Camera.gameObject);
         }
     }
 }

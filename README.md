@@ -62,15 +62,7 @@ UmaMasCot renders 3D Uma Musume models (loaded from your local game data) as an 
    - `init_server_config.py` generates a local `server.toml` from a key file. Pass your own key file with `--key-file PATH`; no key file is bundled.
 5. **Local server path settings:** a release build always uses the bundled `server/server.exe` and ignores these. For a development build without that bundled server, `pet_config.json` carries `ServerExecutable` (left blank — set it to *your* Python interpreter), `ServerWorkDir` (`../UmaAIChatServerPy`, relative to the app's data folder parent — the project folder in the editor) and `ServerArgs` (`server/main.py --config server.toml`, relative to the work dir). Fill in the interpreter for your own machine; none is hardcoded.
 
-> **Directory names:** the project is named **UmaMasCot** (outer folder, previously `UmaAIChat`). Cross-directory tooling resolves paths relative to itself, so only the inner folder names (`UmaAIChat`, `UmaAIChatServerPy`) must stay unchanged — the outer folder can be renamed freely.
-
-### Two private conversations (P1 preview)
-
-Run `DesktopPet / Build Agents P1` in Unity and `python scripts/build_server.py --agents` from `UmaAIChatServerPy`. Both output to `UmaAIChat/Builds/Win64/AgentPet/`. Configure the chat provider in that folder's `server/server.toml` and launch `UmaAgentPet.exe`. The app starts its own loopback service on port 32680. Use `CharaId` and `AgentSecondCharaId` in `pet_config.json` to choose the two characters. Both can use the same ID.
-
-Click a character or the A/B tabs to switch chats. Each slot and character pair has a persistent profile, history, persona and 99 private memories. The shared collection has its own 99 slots. Sharing requires confirmation. Optional automatic chat extraction writes only to the originating profile. Removing a character cancels the session and retains the profile. Restoring it starts a fresh context. P1 leaves screen capture and proactive dialogue off.
-
-The first profile for each character imports that character's legacy memories once. Original files stay intact. History and profile IDs live under `%LOCALAPPDATA%\UmaAIChat\agents`, with the packaged service storing personas and memories in `%LOCALAPPDATA%\UmaAIChat\agents-v1-memory.sqlite3`. Files are local plaintext. After building both components, run `python scripts/probe_agents.py` from `UmaAIChatServerPy` for a Windows smoke test with isolated storage and a local mock model.
+### Desktop members(developing)
 
 ### Repository layout
 
@@ -97,4 +89,18 @@ The first profile for each character imports that character's legacy memories on
 | Memory, screen perception and proactive speech | ✓ |
 | Better interface layout and interaction | ✓ |
 | Support for additional Uma Musume | / |
-| GPT-SoVITS text-to-speech | / |
+| Single pet speech playback and dictation (external services) | / |
+| Single pet custom 3D models (Win64 AssetBundle) | ✓ |
+
+### Single pet interfaces
+
+The viewer settings in `UmaDesktopPet.exe` use the adjacent `pet_config.json`. All three interfaces are off by default. Users supply their own models, voices and services.
+
+| Field | Contract |
+| --- | --- |
+| `TtsEndpoint` | HTTP(S) POST form fields `text`, `id`, `index`, `language`. Returns PCM16 WAV, mono or stereo, 8–192 kHz, up to 16 MiB. Accepts the full URL of the existing `/v1/gpt-sovits` or `/v1/vits-fast` route. |
+| `TtsVoice`, `TtsLanguage` | The voice sets `id`, defaulting to the current character ID. A nonnegative integer voice also sets `index`, otherwise 0. Language defaults to `1`. |
+| `AsrEndpoint` | HTTP(S) POST `audio/wav` with PCM16 audio. Returns UTF-8 JSON `{"text":"…"}`. Manually finishing a recording submits it. The 30-second timeout cancels it. Text is appended to the draft. |
+| `CustomModelPath` | Trusted local file, absolute or relative to the executable. Self-contained Unity 2022.3 URP Win64 AssetBundle with one prefab, meshes and materials, facing +Z. Keeps the current persona. Empty selects the built-in model. |
+
+Optional Animator parameters include `Click`, `Walk`, `Run`, `Idle`, triggers named after the reply's `Action` and `Face` values, and a `Speaking` boolean set during playback.

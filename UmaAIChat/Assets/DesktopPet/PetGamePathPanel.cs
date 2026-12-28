@@ -9,7 +9,7 @@ namespace DesktopPet
     // 启动修复和查看器设置共用同一表单。独立于服务端和设置页的异步重绘。
     internal static class PetGamePathPanel
     {
-        public static void ShowStartup(Transform host, UmaViewerMain main, Action ready)
+        public static void ShowStartup(Transform host, UmaViewerMain main, Action<string> ready)
         {
             PetRuntime.HideLegacyUI();
             Cursor.visible = true;
@@ -27,14 +27,14 @@ namespace DesktopPet
 #if !UNITY_EDITOR
             Screen.SetResolution(720, 440, FullScreenMode.Windowed);
 #endif
-            Show(canvas.transform, main, () =>
+            Show(canvas.transform, main, path =>
             {
                 UnityEngine.Object.Destroy(canvas);
-                ready();
+                ready(path);
             });
         }
 
-        public static void Show(Transform parent, UmaViewerMain main = null, Action ready = null)
+        public static void Show(Transform parent, UmaViewerMain main = null, Action<string> ready = null)
         {
             bool startup = main != null;
             var config = Config.Instance;
@@ -101,6 +101,18 @@ namespace DesktopPet
                 if (startup) Application.Quit();
                 else UnityEngine.Object.Destroy(bg.gameObject);
             });
+#if !PET_DUAL_P0
+            if (startup) Button("CustomModel", "自定义 3D 模型", 24, 264, 158, PetTheme.PanelHeader, () =>
+            {
+                try
+                {
+                    string path = PetCustomModel.ChooseFile();
+                    if (string.IsNullOrEmpty(path)) return;
+                    ready(path);
+                }
+                catch (Exception) { Notify("无法选择自定义模型"); }
+            });
+#endif
             Button("Save", startup ? "保存并继续" : "保存路径", 322, 264, 154, PetTheme.UserBubble, () =>
             {
                 string root = GameResourcePath.Resolve(input.text);
@@ -109,7 +121,7 @@ namespace DesktopPet
                 if (startup)
                 {
                     if (!main.TryStartWithGamePath(root)) { Notify(unreadable); return; }
-                    ready();
+                    ready(null);
                     return;
                 }
                 try

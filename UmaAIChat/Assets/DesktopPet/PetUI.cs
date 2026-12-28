@@ -43,6 +43,9 @@ namespace DesktopPet
         public event Action OnRequestMinimize;
         public event Action<int> OnPetScaleChanged;
         public event Action OnMenuClosed;
+        internal Action<string> ApplyCustomModel;
+        private PetVoice _voice;
+        private Button _mic, _stopSpeech;
 
         private enum CharaFilter { All, Playable, Satellite }
 
@@ -869,10 +872,44 @@ namespace DesktopPet
         private bool _waitingReply;
         private int _requestSerial;
 
+        internal void AttachVoice(PetVoice voice)
+        {
+            _voice = voice;
+            _stopSpeech = PetTheme.Button(_chatTitle.transform.parent, "StopSpeech", "停止朗读",
+                PetTheme.InputBg, PetTheme.TextMain, 16, voice.StopSpeech);
+            PetTheme.Place(_stopSpeech.GetComponent<RectTransform>(), new Vector2(1, .5f),
+                new Vector2(1, .5f), new Vector2(100, 40), new Vector2(-66, 0));
+            _mic = PetTheme.Button(_input.transform.parent, "Mic", "录音",
+                PetTheme.PanelHeader, PetTheme.TextMain, 16, voice.ToggleRecording);
+            PetTheme.Place(_mic.GetComponent<RectTransform>(), new Vector2(1, .5f),
+                new Vector2(1, .5f), new Vector2(90, 46), new Vector2(-96, 0));
+            VoiceStatus(false, "录音");
+        }
+
+        internal void VoiceStatus(bool reading, string label)
+        {
+            if (_mic == null || _stopSpeech == null) return;
+            bool show = !string.IsNullOrWhiteSpace(_cfg.AsrEndpoint);
+            _mic.gameObject.SetActive(show);
+            _mic.GetComponentInChildren<Text>(true).text = label;
+            _input.GetComponent<RectTransform>().offsetMax = new Vector2(show ? -196 : -96, 0);
+            _stopSpeech.gameObject.SetActive(reading);
+            _chatTitle.rectTransform.offsetMax = new Vector2(reading ? -174 : -64, -8);
+        }
+
+        internal void AppendDictation(string text)
+        {
+            if (!ChatVisible || IsMenuOpen) return;
+            _input.text += text;
+            _input.MoveTextEnd(false);
+            _input.ActivateInputField();
+        }
+
         /// <summary>一次提交只触发一次；等待回复时保留草稿，重复回车不重复提交（§3.2.4）。</summary>
         private void Submit()
         {
             if (_input == null || !ChatVisible || IsMenuOpen) return;
+            if (_voice != null && _voice.Dictating) { ShowToast("请先结束录音或取消识别"); return; }
             var text = _input.text;
             if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(text.Trim())) return;
             if (_waitingReply || (CanSubmit != null && !CanSubmit())) return;  // 等待回复时保留输入，重复点击 / 回车不清草稿。
@@ -929,6 +966,7 @@ namespace DesktopPet
 
         public void CloseChat()
         {
+            if (_voice != null) _voice.CancelDictation();
             CaptureChatAnchor();
             _chatOpen = false;
             _inputFocusedLastFrame = false;
@@ -1256,7 +1294,11 @@ namespace DesktopPet
                     PetTheme.PanelHeader, PetTheme.TextMain, 18,
                     () =>
                     {
-                        if (index == 0) OpenCharaPanel();
+                        if (index == 0)
+                        {
+                            if (OnRequestCharaPanel != null) OnRequestCharaPanel();
+                            else OpenCharaPanel();
+                        }
                         else if (index == 1) OpenSettingsPanel();
                         else ShowToast("「" + label + "」功能开发中，已预留入口");
                     });
@@ -1562,10 +1604,77 @@ namespace DesktopPet
             return string.IsNullOrEmpty(name) ? string.Empty : "?chara=" + Uri.EscapeDataString(name);
         }
 
+        private void BuildExtensions()
+        {
+            if (_voice != null)
+            {
+                Section("语音 · 地址留空即关闭");
+                SLabel("回复朗读 · TTS", 14, PetTheme.TextHint, 22);
+                InputRow("tts", "HTTP POST → PCM16 WAV", _cfg.TtsEndpoint);
+                SLabel("音色 ID 或 VITS 序号", 14, PetTheme.TextHint, 22);
+                InputRow("voice", "默认当前角色 ID，VITS 序号默认 0", _cfg.TtsVoice);
+                SLabel("语言参数", 14, PetTheme.TextHint, 22);
+                InputRow("lang", "默认 1", _cfg.TtsLanguage);
+                SLabel("语音输入 · ASR", 14, PetTheme.TextHint, 22);
+                InputRow("asr", "HTTP POST WAV → JSON text", _cfg.AsrEndpoint);
+                ButtonAt("VoiceSave", "保存语音设置", 0, 170, _sy, PetTheme.UserBubble, () => SaveVoice(false));
+                ButtonAt("VoiceTest", "保存并试听", 182, 146, _sy, PetTheme.InputBg, () => SaveVoice(true));
+                ButtonAt("VoiceStop", "停止朗读", 340, 140, _sy, PetTheme.InputBg, _voice.StopSpeech);
+                _sy += 44;
+            }
+            if (ApplyCustomModel == null) return;
+            Section("自定义 3D 模型");
+            SLabel("Win64 AssetBundle · 单个 Prefab · 沿用当前角色人设", 14, PetTheme.TextHint, 22);
+            InputRowWithButton("model", "本地文件路径", _cfg.CustomModelPath, "选择", () =>
+            {
+                try
+                {
+                    string path = PetCustomModel.ChooseFile();
+                    if (!string.IsNullOrEmpty(path)) _settingInputs["model"].text = path;
+                }
+                catch (Exception) { ShowToast("无法打开选择器，请粘贴路径"); }
+            });
+            ButtonAt("ModelLoad", "加载模型", 0, 150, _sy, PetTheme.UserBubble, () =>
+            {
+                string path = Val("model").Trim('"');
+                if (string.IsNullOrWhiteSpace(path)) { ShowToast("请先选择模型文件"); return; }
+                ApplyCustomModel(path);
+            });
+            ButtonAt("ModelReset", "恢复角色模型", 162, 162, _sy, PetTheme.InputBg,
+                () => ApplyCustomModel(""));
+            _sy += 44;
+        }
+
+        internal void ModelField(string path)
+        {
+            if (_settingInputs.TryGetValue("model", out var field) && field != null) field.text = path;
+        }
+
+        private void SaveVoice(bool test)
+        {
+            string tts = Val("tts"), asr = Val("asr");
+            if (!PetVoice.ValidEndpoint(tts) || !PetVoice.ValidEndpoint(asr))
+            { ShowToast("语音地址需要完整的 HTTP 或 HTTPS 地址"); return; }
+            if (test && tts.Length == 0) { ShowToast("请先填写 TTS 地址"); return; }
+            _voice.StopAll();
+            _cfg.TtsEndpoint = tts;
+            _cfg.AsrEndpoint = asr;
+            _cfg.TtsVoice = Val("voice");
+            _cfg.TtsLanguage = Val("lang");
+            VoiceStatus(false, "录音");
+            ShowToast(PetConfig.Save(_cfg) ? "语音设置已保存" : "语音设置仅本次生效，配置写入失败");
+            if (test) _voice.Speak("你好，这是语音试听。");
+        }
+
         private void BuildSettingsContent()
         {
             if (_settingsContent == null) return;
             CloseLlmDropdown();  // 内容重建会销毁输入框，先收起下拉避免选中陈旧引用
+            // 远程配置回填和动作开关会重建整页，保留尚未提交的本地输入。
+            var drafts = new Dictionary<string, string>();
+            foreach (var key in new[] { "tts", "voice", "lang", "asr", "model" })
+                if (_settingInputs.TryGetValue(key, out var field) && field != null)
+                    drafts[key] = field.text;
             float offset = _settingsContent.anchoredPosition.y;
             for (int i = _settingsContent.childCount - 1; i >= 0; i--)
             {
@@ -1590,6 +1699,9 @@ namespace DesktopPet
             ButtonAt("PersonaReset", "恢复默认", 172, 160, _sy, PetTheme.InputBg, ResetPersona);
             _sy += 46;
 
+            BuildExtensions();
+            foreach (var entry in drafts)
+                if (_settingInputs.TryGetValue(entry.Key, out var input)) input.text = entry.Value;
             Section("动作与表情");
             BuildPerformanceRows();
 
@@ -1637,11 +1749,6 @@ namespace DesktopPet
             _memorySummary = SLabel("已保存 " + memCount + " / 99 条记忆，保存在本机", 14, PetTheme.TextHint);
             ButtonAt("OpenMemory", "管理记忆", 0, 140, _sy,
                 memOn ? PetTheme.UserBubble : PetTheme.InputBg, OpenMemoryPanel);
-            _sy += 42;
-            Section("自定义模型 · 预留（3D 资源）");
-            SLabel("功能开发中，已预留入口", 14, PetTheme.TextHint);
-            ButtonAt("ReservedModel", "查看", 0, 100, _sy, PetTheme.InputBg,
-                () => ShowToast("「自定义模型」功能开发中，已预留入口"));
             _sy += 42;
 
             _settingsContent.sizeDelta = new Vector2(0, Mathf.Max(_sy, 700));
@@ -2151,6 +2258,12 @@ namespace DesktopPet
         {
             if (_petMode || _settingsPanel == null) return;
             SetViewerPanel(_settingsPanel);
+            if (_voice != null && _settingInputs.Count == 0)
+            {
+                _sy = 0;
+                BuildExtensions();
+                _settingsContent.sizeDelta = new Vector2(0, _sy);
+            }
             RefreshSettings();
         }
 
@@ -2977,12 +3090,19 @@ namespace DesktopPet
         }
 
         /// <summary>查看器按参考分辨率等比放大 UI；桌宠窗口尺寸不随之缩放。</summary>
+        private float _agentScale = 1;
+        internal void SetAgentScale(float value)
+        {
+            _agentScale = value;
+            ApplyScale(Screen.width, Screen.height);
+        }
+
         private void ApplyScale(int width, int height)
         {
             _lastW = width > 0 ? width : 1280;
             _lastH = height > 0 ? height : 800;
             // 同时约束宽高。超宽屏留出的横向空间不再挤压固定高度的子页。
-            float scale = _petMode || _viewerTray ? 1f : Mathf.Min(
+            float scale = _petMode || _viewerTray ? _agentScale : Mathf.Min(
                 _lastW / Mathf.Max(1280f, _cfg.ViewerReferenceWidth),
                 _lastH / Mathf.Max(800f, _cfg.ViewerReferenceHeight));
             _scaler.scaleFactor = Mathf.Max(0.1f, scale);

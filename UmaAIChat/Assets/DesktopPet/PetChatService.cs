@@ -146,7 +146,7 @@ namespace DesktopPet
             }
             PetLog.Write("Chat failed: " + (error ?? "empty response"));
             var text = "（无法连接服务端：" + Endpoint + "）请检查服务端是否已启动。";
-            if (onReply != null) onReply(new ChatReply { Message = text, Emotion = "默认", Translate = "" });
+            if (onReply != null) onReply(new ChatReply { Code = "TRANSPORT_ERROR", Message = text, Emotion = "默认", Translate = "" });
         }
     }
 }

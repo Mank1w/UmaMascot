@@ -100,7 +100,33 @@ public class UmaAssetManager : MonoBehaviour
         _instance = null;
     }
 
-    public static void PreLoadAndRun(List<UmaDatabaseEntry> entries, Action onDone)
+    // A desktop member owns one reference per bundle. Assembly and motion loads
+    // are synchronous. Preload spans frames and passes the owner explicitly.
+    public sealed class BundleOwner : IDisposable
+    {
+        internal readonly HashSet<string> Keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        internal bool Disposed;
+        public void Dispose()
+        {
+            if (Disposed) return;
+            Disposed = true;
+            if (_instance != null)
+                foreach (var key in Keys) Dereference(key, false, false);
+            Keys.Clear();
+        }
+    }
+
+    private static BundleOwner _owner;
+    internal static bool IsDesktopMemberLoad => _owner != null;
+    public static void WithOwner(BundleOwner owner, Action load)
+    {
+        var before = _owner;
+        _owner = owner;
+        try { load(); }
+        finally { _owner = before; }
+    }
+
+    public static void PreLoadAndRun(List<UmaDatabaseEntry> entries, Action onDone, BundleOwner owner = null)
     {
         if (instance == null)
         {
@@ -112,10 +138,10 @@ public class UmaAssetManager : MonoBehaviour
         if (LoadCoroutine != null)
             return;
 
-        LoadCoroutine = instance.StartCoroutine(instance.PreLoadAsset(entries, onDone));
+        LoadCoroutine = instance.StartCoroutine(instance.PreLoadAsset(entries, onDone, owner));
     }
 
-    private IEnumerator PreLoadAsset(List<UmaDatabaseEntry> entries, Action onDone)
+    private IEnumerator PreLoadAsset(List<UmaDatabaseEntry> entries, Action onDone, BundleOwner owner)
     {
         // 在执行庞大的依赖树解析之前让出一帧，确保上一帧由 UI 唤起的加载进度界面能够得到及时渲染，彻底消除定格卡死
         yield return null;
@@ -157,7 +183,7 @@ public class UmaAssetManager : MonoBehaviour
         for (int i = 0; i < loadItems.Count; i++)
         {
             LoadItem item = loadItems[i];
-            AcquireOne(item.Entry, item.NeverUnload);
+            AcquireOne(item.Entry, item.NeverUnload, owner);
 
             completed++;
             OnLoadProgressChange?.Invoke(completed, loadItems.Count, "Loading");
@@ -217,7 +243,7 @@ public class UmaAssetManager : MonoBehaviour
         }
     }
 
-    private static bool AcquireOne(UmaDatabaseEntry entry, bool neverUnload)
+    private static bool AcquireOne(UmaDatabaseEntry entry, bool neverUnload, BundleOwner owner = null)
     {
         if (instance == null || entry == null || string.IsNullOrEmpty(entry.Name))
             return false;
@@ -233,8 +259,11 @@ public class UmaAssetManager : MonoBehaviour
         if (entry.IsAssetBundle && handle.IsLoaded && handle.Bundle == null)
             ResetExternallyUnloadedHandle(handle);
 
+        owner = owner ?? _owner;
+        if (owner != null && owner.Disposed) return false;
         if (handle.IsLoaded)
         {
+            if (owner != null && !owner.Keys.Add(key)) return true;
             handle.RefCount++;
             SyncLegacyDictionaries(handle);
             return true;
@@ -254,6 +283,7 @@ public class UmaAssetManager : MonoBehaviour
             handle.Bundle = null;
             handle.Stream = null;
             handle.IsLoaded = true;
+            owner?.Keys.Add(key);
             handle.RefCount++;
             SyncLegacyDictionaries(handle);
             OnLoadedBundleUpdate?.Invoke(entry);
@@ -287,6 +317,7 @@ public class UmaAssetManager : MonoBehaviour
             handle.Bundle = bundle;
             handle.Stream = stream;
             handle.IsLoaded = true;
+            owner?.Keys.Add(key);
             handle.RefCount++;
 
             RegisterLoadedBundle(handle);

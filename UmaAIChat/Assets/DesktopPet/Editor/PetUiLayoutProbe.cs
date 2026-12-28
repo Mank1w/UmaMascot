@@ -317,7 +317,9 @@ namespace DesktopPet.Editor
             try
             {
                 var ui = host.AddComponent<PetUI>();
-                ui.Build(new PetConfigData(), new PetChatHistory(path));
+                var cfg = new PetConfigData { AsrEndpoint = "http://127.0.0.1:8000/asr" };
+                ui.Build(cfg, new PetChatHistory(path));
+                PetExtensionProbe.Attach(ui, cfg);
                 var canvas = host.GetComponentInChildren<Canvas>();
                 var scaler = canvas.GetComponent<CanvasScaler>();
                 var root = (RectTransform)canvas.transform;

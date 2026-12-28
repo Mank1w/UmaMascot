@@ -3,6 +3,7 @@ using System.Collections;
 using System.IO;
 using System.Net;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 
@@ -58,10 +59,44 @@ namespace DesktopPet
         private static IEnumerator Run(string method, string url, string body, string contentType,
             int timeoutSec, Action<string> ok, Action<string> fail)
         {
-            Task<string> task;
+            return Send(() => Request(method, url, body, contentType, timeoutSec), ok, fail);
+        }
+
+        internal static IEnumerator PostBytes(string url, byte[] body, string contentType, int maxBytes,
+            CancellationToken cancel, Action<byte[]> ok, Action<string> fail)
+        {
+            return Send(() =>
+            {
+                var req = Create("POST", url, 60);
+                req.ReadWriteTimeout = req.Timeout;
+                using (cancel.Register(req.Abort))
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    Write(req, contentType, body);
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var stream = resp.GetResponseStream() ?? Stream.Null)
+                    using (var data = new MemoryStream())
+                    {
+                        if (resp.ContentLength > maxBytes) throw new InvalidDataException();
+                        byte[] buffer = new byte[16384];
+                        int count;
+                        while ((count = stream.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            if (data.Length + count > maxBytes) throw new InvalidDataException();
+                            data.Write(buffer, 0, count);
+                        }
+                        return data.ToArray();
+                    }
+                }
+            }, ok, fail);
+        }
+
+        private static IEnumerator Send<T>(Func<T> request, Action<T> ok, Action<string> fail) where T : class
+        {
+            Task<T> task;
             try
             {
-                task = Task.Run(() => Request(method, url, body, contentType, timeoutSec));
+                task = Task.Run(request);
             }
             catch (Exception e)
             {
@@ -89,28 +124,35 @@ namespace DesktopPet
             catch (Exception) { /* 退出时服务可能已关闭。 */ }
         }
 
-        private static string Request(string method, string url, string body, string contentType, int timeoutSec)
+        private static HttpWebRequest Create(string method, string url, int timeoutSec)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);
-            // 两条长请求等待回复时，仍须允许移出角色和管理记忆。
+            // 六位成员等待回复时，仍须允许中止相遇和管理档案。
             if (req.RequestUri.AbsolutePath.StartsWith("/v1/agents/", StringComparison.Ordinal))
-                req.ServicePoint.ConnectionLimit = 8;
+                req.ServicePoint.ConnectionLimit = 12;
             req.Method = method;
             req.Timeout = Math.Max(1, timeoutSec) * 1000;
             req.ReadWriteTimeout = 5000;
             req.Proxy = null;            // 核心：强制直连，绕开系统代理
             req.KeepAlive = false;
             req.AllowAutoRedirect = false;
-            if (contentType != null)
+            return req;
+        }
+
+        private static void Write(HttpWebRequest req, string contentType, byte[] bytes)
+        {
+            req.ContentType = contentType;
+            req.ContentLength = bytes.Length;
+            using (Stream stream = req.GetRequestStream())
             {
-                req.ContentType = contentType;
-                byte[] bytes = Encoding.UTF8.GetBytes(body ?? string.Empty);
-                req.ContentLength = bytes.Length;
-                using (Stream stream = req.GetRequestStream())
-                {
-                    stream.Write(bytes, 0, bytes.Length);
-                }
+                stream.Write(bytes, 0, bytes.Length);
             }
+        }
+
+        private static string Request(string method, string url, string body, string contentType, int timeoutSec)
+        {
+            var req = Create(method, url, timeoutSec);
+            if (contentType != null) Write(req, contentType, Encoding.UTF8.GetBytes(body ?? string.Empty));
             using (var resp = (HttpWebResponse)req.GetResponse())
             using (var reader = new StreamReader(resp.GetResponseStream() ?? Stream.Null, Encoding.UTF8))
             {

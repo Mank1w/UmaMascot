@@ -80,6 +80,88 @@ namespace DesktopPet
             yield return new WaitForSecondsRealtime(2.5f);
             if (Rows(a).Count != 3 || a.Unread != 0) { Fail("late"); yield break; }
             PetLog.Write("AGENT_PASS same-character reversed-replies draft unread history memory persona remove restore");
+            yield return ((PetDualPrototype)_host).ProbeMembers();
+        }
+    }
+    internal sealed partial class PetDualPrototype
+    {
+        internal IEnumerator ProbeMembers()
+        {
+            Members();
+            _search.text = "1002";
+            yield return null;
+            var add = _rows.GetComponentsInChildren<Button>().FirstOrDefault();
+            if (!add || !PetDualRegion.Hits(_membersRect.center)) { Fail("member panel"); yield break; }
+            add.onClick.Invoke();
+            float limit = Time.realtimeSinceStartup + 50;
+            while (_changing && Time.realtimeSinceStartup < limit) yield return null;
+            var a = _actors[0];
+            var b = _actors[1];
+            var c = _actors[2];
+            if (c == null || c.Info.Id != 1002) { Fail("join third"); yield break; }
+            var m = _book.live[2];
+            while (!_agents.For(c).Ready && Time.realtimeSinceStartup < limit) yield return null;
+            if (!_agents.For(c).Ready || !VisiblePixels(c)) { Fail("third active"); yield break; }
+            CloseMembers();
+            a.MoveTo(new Vector2(70, 60), _work.size);
+            b.MoveTo(new Vector2(70 + a.Size.x, 60), _work.size);
+            c.MoveTo(new Vector2(70 + 2.1f * a.Size.x, 60), _work.size);
+            _book.social = true;
+            yield return new WaitForSecondsRealtime(1.7f);
+            if (!InMeeting(a) || !InMeeting(b) || InMeeting(c) || !_bubbles[0].gameObject.activeSelf ||
+                !_bubbles[0].GetComponentInChildren<Text>().text.Contains("echo"))
+            { Fail("social first turn"); yield break; }
+            float until = Time.realtimeSinceStartup + 8;
+            while (!_bubbles[1].gameObject.activeSelf && Time.realtimeSinceStartup < until) yield return null;
+            if (!_bubbles[1].gameObject.activeSelf) { Fail("social second turn"); yield break; }
+            Pointer(EventType.MouseDown, 0, a.Area.center);
+            Pointer(EventType.MouseDrag, 0, a.Area.center + Vector2.up * 250);
+            Pointer(EventType.MouseUp, 0, a.Area.center);
+            if (_meeting != null || _bubbles[1].gameObject.activeSelf) { Fail("drag interrupt"); yield break; }
+            yield return new WaitForSecondsRealtime(1.8f);
+            if (!InMeeting(b) || !InMeeting(c)) { Fail("second pair"); yield break; }
+            _agents.Open(c);
+            if (_meeting != null || !_agents.Focused(c)) { Fail("chat interrupt"); yield break; }
+            _agents.Close();
+            yield return new WaitForSecondsRealtime(1.5f);
+            if (_meeting != null) { Fail("repeat"); yield break; }
+            _book.social = false;
+            var pos = c.Position;
+            var old = _agents.For(c).Address;
+            Archive(c);
+            yield return new WaitForSecondsRealtime(.5f);
+            yield return Join(m);
+            c = _actors[2];
+            if (c == null || c.Position != pos || _agents.For(c).Address.agent_id != old.agent_id ||
+                _agents.For(c).Address.instance_id == old.instance_id)
+            { Fail("restore position and identity"); yield break; }
+            until = Time.realtimeSinceStartup + 15;
+            while (!_agents.For(c).Ready && Time.realtimeSinceStartup < until) yield return null;
+            if (!_agents.For(c).Ready) { Fail("reopen third"); yield break; }
+            Archive(c);
+            yield return Erase(m);
+            if (_book.records.Contains(m)) { Fail("erase"); yield break; }
+            for (int i = 2; i < PetRoster.Capacity; i++)
+            {
+                yield return Join(_book.New(1001 + i, false, FreePlace() + _work.position));
+                if (_actors[i] == null) { Fail("add slot " + i); yield break; }
+            }
+            yield return new WaitForSecondsRealtime(.6f);
+            var saved = _book.Reload();
+            for (int i = 0; i < PetRoster.Capacity; i++)
+            {
+                var actor = _actors[i];
+                var snapshot = saved.records.Find(r => r.id == _book.live[i].id);
+                if (snapshot == null || !snapshot.active || snapshot.position != actor.Position + _work.position ||
+                    snapshot.costume != actor.Costume || !_agents.For(actor).Ready || !VisiblePixels(actor))
+                { Fail("six cameras or saved roster " + i); yield break; }
+            }
+            for (int i = 2; i < PetRoster.Capacity; i++) Archive(_actors[i]);
+            Archive(b);
+            Archive(a);
+            yield return null;
+            if (!_members || !PetDualRegion.Hits(_membersRect.center)) { Fail("zero members"); yield break; }
+            PetLog.Write("P2_PASS search third camera pair turns drag chat cooldown restore erase six cameras saved-roster empty");
             Application.Quit();
         }
     }
